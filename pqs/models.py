@@ -78,6 +78,16 @@ class DeadLetter:
 
 
 @dataclass(frozen=True)
+class HistogramSnapshot:
+    """Counts as in a Prometheus histogram: cumulative_counts[i] observations were <= bounds[i]."""
+
+    bounds: tuple[float, ...]  # upper bounds, ascending
+    cumulative_counts: tuple[int, ...]  # one per bound, then a last one for +Inf, equal to count
+    sum: float
+    count: int
+
+
+@dataclass(frozen=True)
 class QueueMetrics:
     queue: str
     ready: dict[str, int]  # by priority name
@@ -93,6 +103,7 @@ class QueueMetrics:
     rejected_total: int  # enqueues refused because the queue was full
     enqueue_rate_per_second: float  # over the last 60 seconds
     ack_rate_per_second: float
+    wait_seconds: dict[str, HistogramSnapshot]  # enqueue to first delivery, by priority name
     config: QueueConfig = field(repr=False, default_factory=QueueConfig)
 
 

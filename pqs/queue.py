@@ -26,7 +26,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from .metrics import RateWindow
+from .metrics import Histogram, RateWindow
 from .models import (
     MAX_WAIT_SECONDS,
     DeadLetter,
@@ -98,6 +98,7 @@ class Queue:
         self._rejected_total = 0  # enqueues refused because the queue was full
         self._enqueue_rate = RateWindow()
         self._ack_rate = RateWindow()
+        self._wait_time = [Histogram() for _ in Priority]  # enqueue to first delivery
 
     # ----- admin -----
 
@@ -241,6 +242,7 @@ class Queue:
                 rejected_total=self._rejected_total,
                 enqueue_rate_per_second=self._enqueue_rate.rate(now),
                 ack_rate_per_second=self._ack_rate.rate(now),
+                wait_seconds={p.name: self._wait_time[p].snapshot() for p in Priority},
                 config=self._config,
             )
 
@@ -313,6 +315,8 @@ class Queue:
     def _lease(self, msg: _Message, now: float, receipt: str) -> Delivery:
         msg.state = State.IN_FLIGHT
         msg.deliveries += 1
+        if msg.deliveries == 1:  # the wait ends at the first delivery; counting redeliveries would count it again
+            self._wait_time[msg.priority].observe(now - msg.enqueued_at)
         msg.receipt = receipt
         deadline = now + self._config.visibility_timeout
         heapq.heappush(self._leases, (deadline, msg.seq, msg.deliveries, msg.id))

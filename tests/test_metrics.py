@@ -5,7 +5,7 @@ import re
 import pytest
 
 from pqs import QueueFull, QueueMetrics, QueueService
-from pqs.metrics import RateWindow, render_prometheus
+from pqs.metrics import WAIT_BUCKETS, Histogram, RateWindow, render_prometheus
 
 
 def test_counts_by_priority_and_in_flight(make_queue):
@@ -111,6 +111,7 @@ def test_prometheus_label_values_are_escaped():
         rejected_total=0,
         enqueue_rate_per_second=0.0,
         ack_rate_per_second=0.0,
+        wait_seconds={},
     )
     assert 'pq_messages_in_flight{queue="we\\"ird\\\\name"} 0' in render_prometheus([m])
 
@@ -126,3 +127,62 @@ def test_refused_enqueues_are_counted(make_queue):
     text = render_prometheus([m])
     assert "# TYPE pq_enqueue_rejected_total counter" in text
     assert 'pq_enqueue_rejected_total{queue="test"} 3' in text
+
+
+# ----- wait time: enqueue to first delivery -----
+
+
+def test_histogram_buckets_are_cumulative_and_a_value_on_a_bound_counts_in_it():
+    h = Histogram()
+    for value in [0.0005, 0.001, 0.05, 0.07, 400]:
+        h.observe(value)
+    s = h.snapshot()
+    assert s.bounds == WAIT_BUCKETS
+    le = dict(zip([*s.bounds, "+Inf"], s.cumulative_counts))
+    assert le == {0.001: 2, 0.005: 2, 0.01: 2, 0.05: 3, 0.1: 4, 0.5: 4, 1: 4, 5: 4, 10: 4, 60: 4, 300: 4, "+Inf": 5}
+    assert (s.count, s.sum) == (5, pytest.approx(400.1215))
+
+
+def test_wait_time_is_observed_at_the_first_delivery_only(make_queue, clock):
+    clock.now = 0.0  # so the wait below is exactly 0.05 s, a bucket bound, with no rounding
+    q = make_queue(visibility_timeout=10)
+    q.enqueue("job", "HIGH")
+    clock.now = 0.05
+    q.dequeue()
+    h = q.metrics().wait_seconds["HIGH"]
+    le = dict(zip([*h.bounds, "+Inf"], h.cumulative_counts))
+    assert (le[0.01], le[0.05], le["+Inf"], h.count, h.sum) == (0, 1, 1, 1, 0.05)
+    clock.advance(10)  # the lease runs out
+    assert q.dequeue().attempt == 2
+    assert q.metrics().wait_seconds["HIGH"] == h  # the redelivery added no observation
+
+
+def test_wait_time_is_kept_per_priority(make_queue, clock):
+    clock.now = 0.0
+    q = make_queue()
+    q.enqueue("low", "LOW")
+    clock.now = 2.0
+    q.enqueue("high", "HIGH")
+    clock.now = 2.5
+    assert q.dequeue().payload == "high"  # waited 0.5 s
+    assert q.dequeue().payload == "low"  # waited 2.5 s
+    w = q.metrics().wait_seconds
+    assert w["HIGH"].cumulative_counts == (0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1)  # from le=0.5 up
+    assert w["LOW"].cumulative_counts == (0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1)  # from le=5 up
+    assert (w["HIGH"].sum, w["LOW"].sum, w["MEDIUM"].count) == (0.5, 2.5, 0)
+
+
+def test_prometheus_wait_histogram_lines(make_queue, clock):
+    clock.now = 0.0
+    q = make_queue()
+    q.enqueue("x", "HIGH")
+    clock.now = 2.0
+    q.dequeue()
+    lines = render_prometheus([q.metrics()]).splitlines()
+    labels = 'queue="test",priority="HIGH"'
+    expected = [f'pq_wait_seconds_bucket{{{labels},le="{le}"}} 0' for le in ["0.001", "0.005", "0.01", "0.05", "0.1", "0.5", "1"]]
+    expected += [f'pq_wait_seconds_bucket{{{labels},le="{le}"}} 1' for le in ["5", "10", "60", "300", "+Inf"]]
+    expected += [f"pq_wait_seconds_sum{{{labels}}} 2.0", f"pq_wait_seconds_count{{{labels}}} 1"]
+    type_line = lines.index("# TYPE pq_wait_seconds histogram")
+    assert lines[type_line + 1 : type_line + 1 + len(expected)] == expected  # HIGH is the first series
+    assert 'pq_wait_seconds_count{queue="test",priority="LOW"} 0' in lines  # idle priorities are still listed

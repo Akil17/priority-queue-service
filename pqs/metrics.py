@@ -1,10 +1,14 @@
-"""Throughput windows and Prometheus text output."""
+"""Throughput windows, the wait-time histogram, and Prometheus text output."""
 
 from __future__ import annotations
 
+import bisect
+import itertools
 from collections.abc import Iterable
 
-from .models import QueueMetrics
+from .models import HistogramSnapshot, QueueMetrics
+
+WAIT_BUCKETS = (0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 60, 300)  # seconds; upper bounds for pq_wait_seconds
 
 
 class RateWindow:
@@ -35,6 +39,27 @@ class RateWindow:
         return total / self._window
 
 
+class Histogram:
+    """How many observed values fell at or below each bound in WAIT_BUCKETS, plus their sum and count.
+
+    observe() is O(log buckets). Not thread-safe on its own: the owning queue calls it under its lock.
+    """
+
+    def __init__(self) -> None:
+        self._counts = [0] * (len(WAIT_BUCKETS) + 1)  # one per bound, then one for values above the last
+        self._sum = 0.0
+        self._count = 0
+
+    def observe(self, value: float) -> None:
+        # bisect_left puts a value equal to a bound in that bound's bucket, as Prometheus "le" means <=.
+        self._counts[bisect.bisect_left(WAIT_BUCKETS, value)] += 1
+        self._sum += value
+        self._count += 1
+
+    def snapshot(self) -> HistogramSnapshot:
+        return HistogramSnapshot(WAIT_BUCKETS, tuple(itertools.accumulate(self._counts)), self._sum, self._count)
+
+
 _METRICS = [
     # name, type, help
     ("pq_messages_ready", "gauge", "Messages waiting to be dequeued, by priority."),
@@ -48,6 +73,7 @@ _METRICS = [
     ("pq_dead_lettered_total", "counter", "Messages moved to the dead-letter store."),
     ("pq_dead_letters_dropped_total", "counter", "Dead letters dropped because the store was full."),
     ("pq_expired_total", "counter", "Messages deleted because their TTL passed before an ack."),
+    ("pq_wait_seconds", "histogram", "Seconds from enqueue to first delivery, by priority."),
 ]
 
 
@@ -72,6 +98,13 @@ def render_prometheus(snapshots: Iterable[QueueMetrics]) -> str:
         samples["pq_dead_lettered_total"].append(f'{{queue="{q}"}} {m.dead_lettered_total}')
         samples["pq_dead_letters_dropped_total"].append(f'{{queue="{q}"}} {m.dead_letters_dropped_total}')
         samples["pq_expired_total"].append(f'{{queue="{q}"}} {m.expired_total}')
+        for priority, h in m.wait_seconds.items():
+            # A histogram's samples are named <name>_bucket, <name>_sum and <name>_count, so these start with the suffix.
+            labels = f'queue="{q}",priority="{priority}"'
+            for bound, count in zip([*h.bounds, "+Inf"], h.cumulative_counts):
+                samples["pq_wait_seconds"].append(f'_bucket{{{labels},le="{bound}"}} {count}')
+            samples["pq_wait_seconds"].append(f"_sum{{{labels}}} {h.sum}")
+            samples["pq_wait_seconds"].append(f"_count{{{labels}}} {h.count}")
 
     lines: list[str] = []
     for name, kind, help_text in _METRICS:

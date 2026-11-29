@@ -92,6 +92,17 @@ def test_a_full_queue_answers_429(api):
     assert api("GET", "/queues/jobs/metrics")[1]["rejected_total"] == 1
 
 
+def test_metrics_json_includes_the_wait_histogram(api):
+    api("POST", "/queues", {"name": "jobs"})
+    api("POST", "/queues/jobs/messages", {"payload": "x", "priority": "HIGH"})
+    api.clock.advance(2)
+    api("POST", "/queues/jobs/dequeue", {})
+    status, m = api("GET", "/queues/jobs/metrics")
+    high = m["wait_seconds"]["HIGH"]
+    assert status == 200 and len(high["cumulative_counts"]) == len(high["bounds"]) + 1
+    assert (high["cumulative_counts"][-1], high["sum"], high["count"], m["wait_seconds"]["LOW"]["count"]) == (1, 2.0, 1, 0)
+
+
 def test_admin_routes(api):
     api("POST", "/queues", {"name": "b"})
     api("POST", "/queues", {"name": "a"})

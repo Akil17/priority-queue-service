@@ -288,4 +288,5 @@ def _dead_letter_json(d: DeadLetter) -> dict:
 def _metrics_json(m: QueueMetrics) -> dict:
     out = {f.name: getattr(m, f.name) for f in dataclasses.fields(m) if f.name != "config"}
     out["config"] = dataclasses.asdict(m.config)
+    out["wait_seconds"] = {p: dataclasses.asdict(h) for p, h in m.wait_seconds.items()}
     return out
