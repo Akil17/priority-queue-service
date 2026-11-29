@@ -138,3 +138,15 @@ def test_bad_json_and_huge_bodies_are_rejected(api):
     conn.endheaders()
     assert conn.getresponse().status == 413
     conn.close()
+
+
+@pytest.mark.parametrize("length", ["-1", "abc"])
+def test_bad_content_length_is_rejected_without_reading(api, length):
+    api("POST", "/queues", {"name": "jobs"})
+    conn = http.client.HTTPConnection("127.0.0.1", api.port, timeout=10)
+    conn.putrequest("POST", "/queues/jobs/messages")
+    conn.putheader("Content-Length", length)
+    conn.endheaders()
+    resp = conn.getresponse()
+    assert (resp.status, json.loads(resp.read())["error"]) == (400, "Bad Request")
+    conn.close()

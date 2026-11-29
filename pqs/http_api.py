@@ -75,6 +75,7 @@ class _HttpError(Exception):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"  # keep connections open between requests
+    timeout = 60  # seconds a client may stay silent mid-request or between requests; long polls don't read the socket
     service: QueueService  # set by make_server
     quiet = True
 
@@ -119,8 +120,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
+            length = -1
+        if length < 0:  # read(-1) would read until the client hangs up, with no size limit
             self.close_connection = True
-            raise _HttpError(HTTPStatus.BAD_REQUEST, "Content-Length must be a number") from None
+            raise _HttpError(HTTPStatus.BAD_REQUEST, "Content-Length must be a non-negative integer")
         if length > MAX_BODY_BYTES:
             self.close_connection = True  # the unread body would corrupt the next request
             raise _HttpError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"request body over {MAX_BODY_BYTES} bytes")
