@@ -1,0 +1,160 @@
+"""Random sequences of operations, checked step by step against a simple reference model.
+
+The model shares no code with the queue. It stores messages in a plain dict and finds the next
+one by sorting everything, which is slow but easy to see is right. Any difference in what
+dequeue returns, what ack/nack does, or what the metrics say fails the test with the seed.
+"""
+
+import math
+import random
+
+import pytest
+
+from pqs import Priority, Queue, QueueConfig, QueueError
+from tests.conftest import FakeClock
+
+
+class Model:
+    def __init__(self, visibility_timeout, max_redeliveries):
+        self.vt = visibility_timeout
+        self.max_redeliveries = max_redeliveries
+        self.msgs = {}  # id -> dict
+        self.arrivals = 0
+        self.dead = set()
+        self.enqueued = 0
+        self.acked = 0
+        self.expired = 0
+        self.redelivered = {"timeout": 0, "nack": 0}
+
+    def add(self, message_id, priority, ttl, now):
+        self.arrivals += 1
+        self.enqueued += 1
+        self.msgs[message_id] = {
+            "id": message_id,
+            "priority": int(priority),
+            "arrival": self.arrivals,
+            "enqueued_at": now,
+            "expires_at": None if ttl is None else now + ttl,
+            "state": "ready",
+            "deliveries": 0,
+            "redeliveries": 0,
+            "deadline": None,
+            "receipt": None,
+        }
+
+    def settle(self, now):
+        for m in [m for m in self.msgs.values() if m["state"] == "in_flight" and m["deadline"] <= now]:
+            self.fail(m, now, "timeout")
+        for m in [m for m in self.msgs.values() if m["state"] == "ready"]:
+            if m["expires_at"] is not None and m["expires_at"] <= now:
+                del self.msgs[m["id"]]
+                self.expired += 1
+
+    def fail(self, m, now, reason):
+        del self.msgs[m["id"]]
+        if m["expires_at"] is not None and m["expires_at"] <= now:
+            self.expired += 1
+            return "expired"
+        if m["redeliveries"] >= self.max_redeliveries:
+            self.dead.add(m["id"])
+            return "dead_lettered"
+        m["redeliveries"] += 1
+        self.redelivered[reason] += 1
+        m.update(state="ready", receipt=None, deadline=None)
+        self.msgs[m["id"]] = m
+        return "requeued"
+
+    def dequeue(self, now):
+        self.settle(now)
+        ready = [m for m in self.msgs.values() if m["state"] == "ready"]
+        if not ready:
+            return None
+        m = sorted(ready, key=lambda m: (m["priority"], m["arrival"]))[0]
+        m.update(state="in_flight", deadline=now + self.vt)
+        m["deliveries"] += 1
+        return m
+
+    def settle_call(self, kind, message_id, receipt, now):
+        self.settle(now)
+        m = self.msgs.get(message_id)
+        if m is None:
+            return "LeaseExpired" if message_id in self.dead else "MessageNotFound"
+        if m["state"] != "in_flight":
+            return "LeaseExpired"
+        if receipt is not None and receipt != m["receipt"]:
+            return "StaleReceipt"
+        if kind == "ack":
+            del self.msgs[message_id]
+            self.acked += 1
+            return None
+        return self.fail(m, now, "nack")
+
+    def ready_counts(self):
+        counts = {p.name: 0 for p in Priority}
+        for m in self.msgs.values():
+            if m["state"] == "ready":
+                counts[Priority(m["priority"]).name] += 1
+        return counts
+
+    def oldest_age(self, now):
+        times = [m["enqueued_at"] for m in self.msgs.values() if m["state"] == "ready"]
+        return 0.0 if not times else now - min(times)
+
+
+def call(fn, *args):
+    try:
+        return fn(*args)
+    except QueueError as exc:
+        return type(exc).__name__
+
+
+@pytest.mark.parametrize("seed", range(300))
+def test_queue_matches_the_model(seed):
+    rng = random.Random(seed)
+    clock = FakeClock()
+    vt = rng.choice([1.0, 5.0, 10.0])
+    max_redeliveries = rng.choice([0, 1, 3])
+    q = Queue("model", QueueConfig(visibility_timeout=vt, max_redeliveries=max_redeliveries, max_dead_letters=10**6), clock)
+    model = Model(vt, max_redeliveries)
+    deliveries = []
+
+    for step in range(200):
+        where = f"seed {seed}, step {step}"
+        op = rng.random()
+        if op < 0.30:
+            priority = rng.choice(list(Priority))
+            ttl = rng.choice([None, None, 1.0, 3.0, 7.0])
+            model.add(q.enqueue(f"m{step}", priority, ttl), priority, ttl, clock.now)
+        elif op < 0.55:
+            d = q.dequeue()
+            expected = model.dequeue(clock.now)
+            assert (d is None) == (expected is None), where
+            if d is not None:
+                assert (d.message_id, d.attempt, int(d.priority)) == (expected["id"], expected["deliveries"], expected["priority"]), where
+                expected["receipt"] = d.receipt
+                deliveries.append(d)
+        elif op < 0.78:
+            kind = "ack" if op < 0.70 else "nack"
+            if deliveries and rng.random() < 0.9:
+                d = rng.choice(deliveries)
+                message_id, receipt = d.message_id, rng.choice([d.receipt, None])
+            else:
+                message_id, receipt = "unknown-id", None
+            fn = q.ack if kind == "ack" else q.nack
+            got = call(fn, message_id, receipt)
+            assert got == model.settle_call(kind, message_id, receipt, clock.now), where
+        else:
+            clock.advance(rng.choice([0.5, 1.0, vt, rng.uniform(0, 2 * vt)]))
+
+        q.check_invariants()
+        m = q.metrics()
+        model.settle(clock.now)
+        assert m.ready == model.ready_counts(), where
+        assert m.in_flight == sum(1 for x in model.msgs.values() if x["state"] == "in_flight"), where
+        assert sum(m.enqueued_total.values()) == model.enqueued, where
+        assert sum(m.acked_total.values()) == model.acked, where
+        assert (m.expired_total, m.dead_lettered_total) == (model.expired, len(model.dead)), where
+        assert m.redelivered_total == model.redelivered, where
+        assert math.isclose(m.oldest_ready_age_seconds, model.oldest_age(clock.now)), where
+
+    assert {d.message_id for d in q.dead_letters(limit=10**6)} == model.dead

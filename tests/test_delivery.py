@@ -1,0 +1,273 @@
+"""Visibility timeout, ack and nack rules, retries, the dead-letter store, TTL and input checks."""
+
+import math
+
+import pytest
+
+from pqs import InvalidArgument, LeaseExpired, MessageNotFound, PayloadTooLarge, StaleReceipt
+
+# ----- visibility timeout -----
+
+
+def test_dequeued_message_is_hidden_until_its_lease_runs_out(make_queue, clock):
+    q = make_queue(visibility_timeout=30)
+    mid = q.enqueue("job")
+    first = q.dequeue()
+    assert (first.message_id, first.attempt) == (mid, 1)
+    assert q.dequeue() is None
+    clock.advance(29.999)
+    assert q.dequeue() is None
+    clock.advance(0.001)
+    again = q.dequeue()
+    assert (again.message_id, again.attempt) == (mid, 2)
+    assert again.receipt != first.receipt
+
+
+def test_acked_message_never_comes_back(make_queue, clock):
+    q = make_queue(visibility_timeout=5)
+    q.enqueue("job")
+    d = q.dequeue()
+    q.ack(d.message_id, d.receipt)
+    clock.advance(100)
+    assert q.dequeue() is None
+    m = q.metrics()
+    assert (m.in_flight, m.acked_total["MEDIUM"], m.redelivered_total["timeout"]) == (0, 1, 0)
+
+
+# ----- ack rules -----
+
+
+def test_ack_of_unknown_or_already_acked_id_is_not_found(make_queue):
+    q = make_queue()
+    with pytest.raises(MessageNotFound):
+        q.ack("nope")
+    q.enqueue("job")
+    d = q.dequeue()
+    q.ack(d.message_id)
+    with pytest.raises(MessageNotFound):
+        q.ack(d.message_id)
+
+
+def test_ack_after_the_lease_ran_out_is_rejected_and_the_message_is_redelivered(make_queue, clock):
+    q = make_queue(visibility_timeout=5)
+    q.enqueue("job")
+    d = q.dequeue()
+    clock.advance(5)
+    with pytest.raises(LeaseExpired):
+        q.ack(d.message_id)
+    with pytest.raises(LeaseExpired):
+        q.ack(d.message_id, d.receipt)
+    assert q.dequeue().attempt == 2
+
+
+def test_late_ack_with_an_old_receipt_does_not_remove_the_new_delivery(make_queue, clock):
+    q = make_queue(visibility_timeout=5)
+    q.enqueue("job")
+    a = q.dequeue()
+    clock.advance(5)
+    b = q.dequeue()  # redelivered to consumer B
+    with pytest.raises(StaleReceipt):
+        q.ack(a.message_id, a.receipt)
+    q.ack(b.message_id, b.receipt)
+    assert q.metrics().acked_total["MEDIUM"] == 1
+
+
+def test_ack_by_id_alone_is_accepted_while_anyone_holds_the_message(make_queue, clock):
+    # The brief acks "by ID". Without a receipt the service can't tell consumer A from B,
+    # so an id-only ack succeeds whenever the message is in flight. Pass the receipt to prevent this.
+    q = make_queue(visibility_timeout=5)
+    q.enqueue("job")
+    a = q.dequeue()
+    clock.advance(5)
+    b = q.dequeue()
+    q.ack(a.message_id)  # A's late, id-only ack removes B's delivery
+    with pytest.raises(MessageNotFound):
+        q.ack(b.message_id, b.receipt)
+
+
+def test_nack_puts_the_message_back_now_and_counts_a_redelivery(make_queue):
+    q = make_queue(visibility_timeout=300)
+    q.enqueue("job")
+    d = q.dequeue()
+    assert q.nack(d.message_id, d.receipt) == "requeued"
+    again = q.dequeue()
+    assert again.attempt == 2
+    assert q.metrics().redelivered_total == {"timeout": 0, "nack": 1}
+    with pytest.raises(StaleReceipt):
+        q.nack(again.message_id, d.receipt)
+
+
+def test_nack_of_a_message_not_in_flight_is_rejected(make_queue, clock):
+    q = make_queue(visibility_timeout=5)
+    q.enqueue("job")
+    d = q.dequeue()
+    clock.advance(5)
+    with pytest.raises(LeaseExpired):
+        q.nack(d.message_id)
+    with pytest.raises(MessageNotFound):
+        q.nack("nope")
+
+
+# ----- retry limit and dead-letter store -----
+
+
+def fail_once(q, clock, how):
+    d = q.dequeue()
+    assert d is not None
+    if how == "nack":
+        return d, q.nack(d.message_id, d.receipt)
+    clock.advance(q.config.visibility_timeout)
+    q.metrics()  # any call applies the timeout
+    return d, None
+
+
+@pytest.mark.parametrize("how", ["timeout", "nack"])
+def test_retry_limit_boundary(make_queue, clock, how):
+    q = make_queue(visibility_timeout=10, max_redeliveries=2)
+    mid = q.enqueue("poison", "HIGH")
+    for attempt in (1, 2):  # failures 1 and 2 put it back
+        d, _ = fail_once(q, clock, how)
+        assert d.attempt == attempt
+        assert q.metrics().ready["HIGH"] == 1
+    d, outcome = fail_once(q, clock, how)  # failure 3 exceeds 2 redeliveries
+    assert d.attempt == 3
+    if how == "nack":
+        assert outcome == "dead_lettered"
+    assert q.dequeue() is None
+    m = q.metrics()
+    assert (m.dead_letters, m.dead_lettered_total, m.redelivered_total[how]) == (1, 1, 2)
+    [dead] = q.dead_letters()
+    assert (dead.message_id, dead.attempts, dead.reason, dead.payload) == (mid, 3, how, "poison")
+    with pytest.raises(LeaseExpired):
+        q.ack(mid)
+
+
+def test_zero_redeliveries_dead_letters_on_the_first_failure(make_queue, clock):
+    q = make_queue(visibility_timeout=10, max_redeliveries=0)
+    q.enqueue("job")
+    fail_once(q, clock, "timeout")
+    assert q.dequeue() is None
+    assert q.metrics().dead_lettered_total == 1
+
+
+def test_full_dead_letter_store_drops_the_oldest_and_counts_it(make_queue):
+    q = make_queue(max_redeliveries=0, max_dead_letters=2)
+    ids = [q.enqueue(str(i)) for i in range(3)]
+    for _ in ids:
+        d = q.dequeue()
+        q.nack(d.message_id)
+    assert [d.message_id for d in q.dead_letters()] == ids[1:]
+    m = q.metrics()
+    assert (m.dead_letters, m.dead_lettered_total, m.dead_letters_dropped_total) == (2, 3, 1)
+    q.configure(max_dead_letters=1)
+    assert [d.message_id for d in q.dead_letters()] == ids[2:]
+    assert q.metrics().dead_letters_dropped_total == 2
+
+
+def test_dead_letters_limit(make_queue):
+    q = make_queue(max_redeliveries=0)
+    for i in range(5):
+        q.enqueue(str(i))
+        q.nack(q.dequeue().message_id)
+    assert len(q.dead_letters(limit=3)) == 3
+    with pytest.raises(InvalidArgument):
+        q.dead_letters(limit=0)
+
+
+# ----- TTL -----
+
+
+def test_message_that_waits_past_its_ttl_is_deleted_and_counted(make_queue, clock):
+    q = make_queue()
+    q.enqueue("stale", "HIGH", ttl_seconds=5)
+    q.enqueue("fresh", "LOW")
+    clock.advance(5)  # exactly at the TTL counts as expired
+    assert q.dequeue().payload == "fresh"
+    m = q.metrics()
+    assert (m.expired_total, m.ready["HIGH"], m.dead_lettered_total) == (1, 0, 0)
+
+
+def test_ttl_passing_while_in_flight_still_allows_the_ack(make_queue, clock):
+    q = make_queue(visibility_timeout=30)
+    q.enqueue("job", ttl_seconds=5)
+    d = q.dequeue()
+    clock.advance(10)
+    q.ack(d.message_id, d.receipt)
+    assert (q.metrics().acked_total["MEDIUM"], q.metrics().expired_total) == (1, 0)
+
+
+@pytest.mark.parametrize("how", ["timeout", "nack"])
+def test_failed_message_past_its_ttl_expires_instead_of_retrying(make_queue, clock, how):
+    q = make_queue(visibility_timeout=30, max_redeliveries=5)
+    q.enqueue("job", ttl_seconds=5)
+    d = q.dequeue()
+    if how == "nack":
+        clock.advance(10)
+        assert q.nack(d.message_id) == "expired"
+    else:
+        clock.advance(30)
+    assert q.dequeue() is None
+    m = q.metrics()
+    assert (m.expired_total, m.dead_lettered_total, m.in_flight) == (1, 0, 0)
+
+
+# ----- settings -----
+
+
+def test_new_visibility_timeout_applies_to_the_next_dequeue_only(make_queue, clock):
+    q = make_queue(visibility_timeout=10)
+    q.enqueue("a")
+    q.enqueue("b")
+    q.dequeue()  # a: 10 s lease
+    q.configure(visibility_timeout=100)
+    q.dequeue()  # b: 100 s lease
+    clock.advance(10)
+    assert q.dequeue().payload == "a"
+    clock.advance(50)
+    assert q.dequeue() is None
+
+
+@pytest.mark.parametrize("changes", [{"colour": "red"}, {"visibility_timeout": 0}, {"max_redeliveries": -1}, {"max_redeliveries": 1.5}])
+def test_bad_settings_are_rejected_and_old_ones_kept(make_queue, changes):
+    q = make_queue(visibility_timeout=7)
+    with pytest.raises(InvalidArgument):
+        q.configure(**changes)
+    assert q.config.visibility_timeout == 7
+
+
+# ----- input checks -----
+
+
+def test_payload_size_limit(make_queue):
+    q = make_queue(max_payload_bytes=4)
+    q.enqueue(b"1234")
+    with pytest.raises(PayloadTooLarge):
+        q.enqueue("12345")
+    with pytest.raises(PayloadTooLarge):
+        q.enqueue("ééé")  # 6 bytes in UTF-8
+
+
+def test_bytes_payload_is_copied(make_queue):
+    q = make_queue()
+    data = bytearray(b"abc")
+    q.enqueue(data)
+    data[0] = ord("z")
+    assert q.dequeue().payload == b"abc"
+
+
+@pytest.mark.parametrize("payload", [None, 5, {"a": 1}])
+def test_payload_must_be_text_or_bytes(make_queue, payload):
+    with pytest.raises(InvalidArgument):
+        make_queue().enqueue(payload)
+
+
+@pytest.mark.parametrize("ttl", [0, -1, math.nan, math.inf, True, "5"])
+def test_bad_ttl_is_rejected(make_queue, ttl):
+    with pytest.raises(InvalidArgument):
+        make_queue().enqueue("x", ttl_seconds=ttl)
+
+
+@pytest.mark.parametrize("wait", [-1, 20.5, math.nan, "1"])
+def test_bad_wait_is_rejected(make_queue, wait):
+    with pytest.raises(InvalidArgument):
+        make_queue().dequeue(wait_seconds=wait)

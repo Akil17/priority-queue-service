@@ -1,0 +1,135 @@
+"""Public types: priorities, queue settings, what a consumer receives, and errors."""
+
+from __future__ import annotations
+
+import enum
+import math
+import re
+from dataclasses import dataclass, field
+
+QUEUE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
+MAX_WAIT_SECONDS = 20.0  # longest a dequeue may block (long poll), like SQS
+
+
+class Priority(enum.IntEnum):
+    """Lower value is served first."""
+
+    HIGH = 0
+    MEDIUM = 1
+    LOW = 2
+
+    @classmethod
+    def parse(cls, value: object) -> Priority:
+        if isinstance(value, Priority):
+            return value
+        if isinstance(value, str):
+            try:
+                return cls[value.strip().upper()]
+            except KeyError:
+                pass
+        raise InvalidArgument(f"priority must be one of {[p.name for p in cls]}, got {value!r}")
+
+
+class State(enum.Enum):
+    """Where a stored message is. Acked and expired messages are deleted, so they have no state."""
+
+    READY = "ready"
+    IN_FLIGHT = "in_flight"
+    DEAD = "dead"
+
+
+@dataclass(frozen=True)
+class QueueConfig:
+    visibility_timeout: float = 30.0  # seconds a dequeued message stays hidden
+    max_redeliveries: int = 5  # returns to the line after a failure; one more failure -> dead-letter
+    max_payload_bytes: int = 256 * 1024
+    max_dead_letters: int = 10_000  # oldest dead letter is dropped (and counted) past this
+
+    def __post_init__(self) -> None:
+        if not _is_positive_number(self.visibility_timeout):
+            raise InvalidArgument("visibility_timeout must be a positive number of seconds")
+        for name in ("max_redeliveries", "max_payload_bytes", "max_dead_letters"):
+            value = getattr(self, name)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise InvalidArgument(f"{name} must be a non-negative integer")
+        if self.max_payload_bytes == 0 or self.max_dead_letters == 0:
+            raise InvalidArgument("max_payload_bytes and max_dead_letters must be at least 1")
+
+
+@dataclass(frozen=True)
+class Delivery:
+    """What a consumer gets from dequeue."""
+
+    message_id: str
+    payload: bytes | str
+    priority: Priority
+    receipt: str  # identifies this delivery; pass it to ack/nack to reject a late ack
+    attempt: int  # 1 on the first delivery, 2 on the first redelivery, ...
+
+
+@dataclass(frozen=True)
+class DeadLetter:
+    message_id: str
+    payload: bytes | str
+    priority: Priority
+    attempts: int
+    reason: str  # "timeout" or "nack": what caused the last failure
+
+
+@dataclass(frozen=True)
+class QueueMetrics:
+    queue: str
+    ready: dict[str, int]  # by priority name
+    in_flight: int
+    dead_letters: int  # currently held in the dead-letter store
+    oldest_ready_age_seconds: float  # 0.0 when nothing is ready
+    enqueued_total: dict[str, int]
+    acked_total: dict[str, int]
+    redelivered_total: dict[str, int]  # by reason: timeout, nack
+    dead_lettered_total: int
+    dead_letters_dropped_total: int
+    expired_total: int
+    enqueue_rate_per_second: float  # over the last 60 seconds
+    ack_rate_per_second: float
+    config: QueueConfig = field(repr=False, default_factory=QueueConfig)
+
+
+class QueueError(Exception):
+    """Base class for every error this service raises on purpose."""
+
+
+class InvalidArgument(QueueError, ValueError):
+    pass
+
+
+class PayloadTooLarge(InvalidArgument):
+    pass
+
+
+class QueueNotFound(QueueError, LookupError):
+    pass
+
+
+class QueueAlreadyExists(QueueError):
+    pass
+
+
+class MessageNotFound(QueueError, LookupError):
+    """Unknown id, or the message was already acked or expired."""
+
+
+class LeaseExpired(QueueError):
+    """The caller's hold on the message ran out: it is back in line or dead-lettered."""
+
+
+class StaleReceipt(LeaseExpired):
+    """The receipt belongs to an earlier delivery; the message was redelivered since."""
+
+
+def _is_positive_number(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    )

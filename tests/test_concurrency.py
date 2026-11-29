@@ -1,0 +1,215 @@
+"""Many producers and consumers at once, on the real clock.
+
+Every thread is joined with a time limit, so a deadlock or a lost wake-up fails the test
+instead of hanging the run.
+"""
+
+import random
+import threading
+import time
+
+from pqs import LeaseExpired, Priority, Queue, QueueConfig
+
+JOIN_LIMIT = 30.0  # seconds; far above the normal run time of each test
+
+
+def run_all(targets):
+    errors = []
+
+    def guard(fn):
+        def wrapped():
+            try:
+                fn()
+            except BaseException as exc:  # reported in the main thread
+                errors.append(exc)
+
+        return wrapped
+
+    threads = [threading.Thread(target=guard(t), daemon=True) for t in targets]
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + JOIN_LIMIT
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+    assert not any(t.is_alive() for t in threads), "threads still running: deadlock or lost wake-up"
+    if errors:
+        raise errors[0]
+
+
+def test_concurrent_producers_and_consumers_deliver_each_message_exactly_once():
+    # The lease (60 s) is far longer than the test, so no message may come back: exactly once here.
+    q = Queue("jobs", QueueConfig(visibility_timeout=60))
+    producers, per_producer, consumers = 8, 2000, 8
+    total = producers * per_producer
+    enqueued, delivered = [], []
+    lock = threading.Lock()
+
+    def produce(p):
+        mine = [q.enqueue(f"{p}-{i}", random.choice(list(Priority))) for i in range(per_producer)]
+        with lock:
+            enqueued.extend(mine)
+
+    def consume():
+        while True:
+            with lock:
+                if len(delivered) >= total:
+                    return
+            d = q.dequeue(wait_seconds=0.1)
+            if d is None:
+                continue
+            q.ack(d.message_id, d.receipt)
+            with lock:
+                delivered.append(d.message_id)
+
+    run_all([lambda p=p: produce(p) for p in range(producers)] + [consume] * consumers)
+    assert len(delivered) == len(set(delivered)) == total
+    assert set(delivered) == set(enqueued)
+    m = q.metrics()
+    assert (sum(m.ready.values()), m.in_flight, sum(m.acked_total.values())) == (0, 0, total)
+    q.check_invariants()
+
+
+def test_each_consumer_sees_priority_then_fifo_order():
+    # Filled first, then drained by 8 consumers at once. Each consumer's own sequence must be
+    # in (priority, arrival) order, because whatever it got later was already waiting earlier.
+    q = Queue("jobs", QueueConfig(visibility_timeout=60))
+    rng = random.Random(7)
+    for i in range(6000):
+        q.enqueue(str(i), rng.choice(list(Priority)))
+    seen = [[] for _ in range(8)]
+
+    def consume(k):
+        while (d := q.dequeue()) is not None:
+            seen[k].append((d.priority, int(d.payload)))
+            q.ack(d.message_id)
+
+    run_all([lambda k=k: consume(k) for k in range(8)])
+    assert sum(map(len, seen)) == 6000
+    for got in seen:
+        assert got == sorted(got)
+
+
+def test_crashing_consumers_never_lose_or_double_settle_a_message():
+    # Consumers drop 20% of deliveries (a crash) and nack 10%. With 50 ms leases, messages are
+    # redelivered while others are still working. Exactly-once is impossible here; what must hold
+    # is that every message ends acked or dead-lettered, never both, and the totals add up.
+    q = Queue("jobs", QueueConfig(visibility_timeout=0.05, max_redeliveries=3))
+    total = 2000
+    acked, ids = [], []
+    lock = threading.Lock()
+    done = threading.Event()
+
+    def produce(p):
+        mine = [q.enqueue(f"{p}-{i}", random.choice(list(Priority))) for i in range(total // 4)]
+        with lock:
+            ids.extend(mine)
+
+    def consume(seed):
+        rng = random.Random(seed)
+        while not done.is_set():
+            d = q.dequeue(wait_seconds=0.05)
+            if d is None:
+                continue
+            roll = rng.random()
+            if roll < 0.2:
+                continue  # crash: never ack; the lease will run out
+            try:
+                if roll < 0.3:
+                    q.nack(d.message_id, d.receipt)
+                else:
+                    q.ack(d.message_id, d.receipt)
+                    with lock:
+                        acked.append(d.message_id)
+            except LeaseExpired:
+                pass  # we were too slow; the message is someone else's now
+
+    def watch():
+        # Reads metrics and checks the bookkeeping while everything else runs.
+        give_up = time.monotonic() + JOIN_LIMIT - 5
+        while time.monotonic() < give_up:
+            q.check_invariants()
+            m = q.metrics()
+            if sum(m.acked_total.values()) + m.dead_lettered_total == total:
+                break
+            time.sleep(0.01)
+        done.set()
+
+    run_all([lambda p=p: produce(p) for p in range(4)] + [lambda s=s: consume(s) for s in range(6)] + [watch])
+    dead = {d.message_id for d in q.dead_letters(limit=total)}
+    assert len(acked) == len(set(acked)), "a message was acked twice"
+    assert not dead & set(acked), "a message was both acked and dead-lettered"
+    assert dead | set(acked) == set(ids), "a message was lost"
+    assert all(d.attempts == 4 for d in q.dead_letters(limit=total))
+    m = q.metrics()
+    assert (sum(m.ready.values()), m.in_flight, m.dead_lettered_total) == (0, 0, len(dead))
+    q.check_invariants()
+
+
+def test_waiting_consumer_wakes_when_a_message_arrives():
+    q = Queue("jobs")
+    got = []
+
+    def consume():
+        start = time.monotonic()
+        d = q.dequeue(wait_seconds=5)
+        got.append((d.payload, time.monotonic() - start))
+
+    def produce():
+        time.sleep(0.1)
+        q.enqueue("hello")
+
+    run_all([consume, produce])
+    payload, waited = got[0]
+    assert payload == "hello" and 0.05 < waited < 1.0
+
+
+def test_waiting_dequeue_gives_up_after_its_wait():
+    q = Queue("jobs")
+    start = time.monotonic()
+    assert q.dequeue(wait_seconds=0.2) is None
+    assert 0.19 < time.monotonic() - start < 1.0
+
+
+def test_waiting_consumer_wakes_when_a_lease_runs_out():
+    # No background thread exists, so the waiter itself must wake at the lease deadline.
+    q = Queue("jobs", QueueConfig(visibility_timeout=0.2))
+    q.enqueue("job")
+    first = q.dequeue()
+    start = time.monotonic()
+    again = q.dequeue(wait_seconds=5)
+    assert (again.message_id, again.attempt) == (first.message_id, 2)
+    assert 0.15 < time.monotonic() - start < 1.0
+
+
+def test_every_waiter_gets_a_message_no_lost_wakeups():
+    q = Queue("jobs")
+    got = []
+    lock = threading.Lock()
+
+    def consume():
+        d = q.dequeue(wait_seconds=5)
+        with lock:
+            got.append(d)
+
+    def produce():
+        time.sleep(0.1)
+        for i in range(5):
+            q.enqueue(str(i))
+
+    start = time.monotonic()
+    run_all([consume] * 5 + [produce])
+    assert sorted(d.payload for d in got) == ["0", "1", "2", "3", "4"]
+    assert time.monotonic() - start < 2.0
+
+
+def test_a_waiting_dequeue_does_not_block_other_calls():
+    q = Queue("jobs")
+    waiter = threading.Thread(target=lambda: q.dequeue(wait_seconds=2), daemon=True)
+    waiter.start()
+    time.sleep(0.05)
+    start = time.monotonic()
+    q.enqueue("x")  # takes the same lock the waiter is sleeping on
+    q.metrics()
+    assert time.monotonic() - start < 0.5
+    waiter.join(JOIN_LIMIT)
+    assert not waiter.is_alive()
