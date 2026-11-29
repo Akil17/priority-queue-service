@@ -8,8 +8,9 @@ There are no runtime dependencies. The tests need `pytest`. Requires Python 3.11
 
 ```bash
 python3 -m pip install pytest      # only needed for the tests
-python3 -m pytest                  # 425 tests, about 6 s
+python3 -m pytest                  # 428 tests, about 7 s
 python3 -m stubs.demo              # producers + randomly crashing consumers, then checks nothing was lost
+python3 -m bench.measure           # memory per message and throughput, about 10 s
 
 python3 -m pqs --port 8080         # HTTP service
 python3 -m stubs.producer --count 500 --visibility-timeout 1     # in another terminal
@@ -74,11 +75,12 @@ enqueue -> READY --dequeue--> IN_FLIGHT --ack--> deleted
 ### Concurrency
 
 - **One lock per queue.** A dequeue changes the ready heaps, the lease heap and several counters together, and one lock keeps them consistent with little code to reason about. Different queues never share a lock. The service's own lock covers only creating and finding queues.
-- **Why not finer locks.** CPython's global interpreter lock caps a single queue anyway. Measured on my machine with no HTTP: about 320,000 enqueue→dequeue→ack cycles per second on one thread, and about 60,000 with 4 producers and 4 consumers. Splitting the lock would add risk without adding throughput here. The real way to scale is more queues, or partitions (see below).
+- **Why not finer locks.** CPython's global interpreter lock caps a single queue anyway. Measured with `bench/measure.py` (Python 3.14, Apple silicon, no HTTP): about 153,000 enqueue→dequeue→ack cycles per second on one thread, and about 77,000 messages per second with 4 producers and 4 consumers on one queue. Splitting the lock would add risk without adding throughput here. The real way to scale is more queues, or partitions (see below).
 - **No background threads.** Every public method starts with `_housekeep(now)`, which returns expired leases to the line, dead-letters or expires what is due, and compacts heaps. State is therefore correct whenever anyone looks at it, including a metrics scrape on an idle queue. Tests can drive time with a fake clock.
 - **Long-poll dequeue** waits on a condition variable and is woken by enqueues and requeues. With no background thread to wake it when a lease runs out, a waiter sleeps no longer than the next lease deadline. Each new lease also wakes one waiter, so a waiter that went to sleep before that lease existed learns its deadline.
 - **Over HTTP**, a long poll waits in 0.25 s slices and stops if the client hung up, so a client that gave up isn't handed the next message.
-- **Ids are made outside the lock.** `uuid4` makes a system call, which releases the interpreter lock. While measuring, I found that consumers spinning on an empty queue made producers 400× slower, because each producer then waited a full switch interval to get the interpreter lock back. That is why dequeue blocks instead of returning immediately in a loop, and why the consumer stubs long-poll.
+- **Ids are made outside the lock.** `uuid4` makes a system call, so it is kept out of the critical section.
+- **Why consumers long-poll instead of spinning.** In an early prototype, consumers spinning on an empty queue made producers 400× slower. Each producer had to wait a full interpreter switch interval to get the interpreter lock back after its system call. In this code the cost is smaller (77,000 down to 63,000 messages/s in `bench/measure.py`), because every dequeue call itself makes a system call and so hands the interpreter lock back. The cost of spinning depends on details like that, and it burns CPU either way, so dequeue can block and the consumer stubs use it.
 
 ### Delivery guarantee
 
@@ -132,13 +134,13 @@ At-least-once. A message leaves the service only by being acked, dead-lettered, 
 
 ## Scaling, durability and node failure
 
-**Capacity first.** One waiting message with a 1 KB payload takes about 1.25 KB of memory here (measured).
+**Capacity first.** One waiting message with a 1 KB payload takes about 1.4 KB of memory here (1,408 bytes, measured by `bench/measure.py`).
 
 | Waiting messages | Memory |
 |---|---|
-| 1,000 | 1.25 MB |
-| 1 million | 1.25 GB, still one process |
-| 100 million | 125 GB, past the point of keeping it all in memory |
+| 1,000 | 1.4 MB |
+| 1 million | 1.4 GB, still one process |
+| 100 million | 140 GB, past the point of keeping it all in memory |
 
 For rates, a day is about 100,000 seconds. So 1 million messages a day is only about 12 a second, while 1 million a second is about 86 billion a day. The design changes at four points, defined by what breaks:
 
@@ -157,7 +159,7 @@ For rates, a day is about 100,000 seconds. So 1 million messages a day is only a
 - Stateless API servers route each call to the owner of the queue.
 - A queue too busy for one machine is split into partitions. Enqueue spreads messages across them. Dequeue asks two random partitions and takes the better head (the "power of two choices"), or uses a per-partition summary such as "has HIGH ready".
 - This is where "should usually receive the highest-priority message" comes in: across partitions, a LOW message can be served while a HIGH one waits in another partition. Prefetch buffers make that worse, so they stay small and refill HIGH first.
-- Meta's FOQS, a distributed priority queue serving close to a trillion items a day, works this way. It shards MySQL, keeps an in-memory index of ready items per shard, and merges across shards in a prefetch buffer. It lists strict ordering as future work.
+- For reference, Meta's FOQS is a distributed priority queue handling close to a trillion items a day. It shards MySQL, keeps an in-memory index of ready items per shard, merges across shards in a prefetch buffer, and lists strict ordering as future work.
 
 **One node going down.**
 - A follower that holds the queue's log takes over through leader election (for example Raft) and replays the log.
@@ -187,7 +189,7 @@ For rates, a day is about 100,000 seconds. So 1 million messages a day is only a
 <!-- Edit this section in your own words before submitting. -->
 
 I used Claude Code throughout. AI wrote most of the code, so I spent the effort on making its output checkable, not on prompting:
-- **Before building:** sized the problem with back-of-envelope sums and measured CPython's limits. That measurement found the 400× slowdown from spinning consumers, which shaped the long-poll design.
+- **Before building:** sized the problem with back-of-envelope sums and measured CPython's limits on a prototype. The prototype showed spinning consumers collapsing throughput, which shaped the long-poll design. The figures quoted here were re-measured on the final code (`bench/measure.py`).
 - **Fixed assumptions:** the open questions are written as explicit assumptions above, each tied to the one function where it changes.
 - **Checking the code:**
   - a reference model that shares no code with the queue, run over 300 random seeds

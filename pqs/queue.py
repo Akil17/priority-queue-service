@@ -106,6 +106,7 @@ class Queue:
     def configure(self, /, **changes: object) -> QueueConfig:
         """Change settings. New values apply to the next dequeue or failure; current leases keep their deadlines."""
         with self._lock:
+            self._housekeep(self._clock())  # failures already due are judged under the old settings
             try:
                 new = dataclasses.replace(self._config, **changes)
             except TypeError as exc:  # unknown setting name

@@ -308,3 +308,13 @@ def test_dead_letters_applies_due_timeouts_itself(make_queue, clock):
 def test_text_that_is_not_valid_unicode_is_rejected(make_queue):
     with pytest.raises(InvalidArgument):
         make_queue().enqueue("\ud800")
+
+
+def test_configure_judges_failures_already_due_under_the_old_settings(make_queue, clock):
+    q = make_queue(visibility_timeout=1, max_redeliveries=0)
+    q.enqueue("job")
+    q.dequeue()
+    clock.advance(1)  # the lease ran out while max_redeliveries was 0
+    q.configure(max_redeliveries=3)
+    m = q.metrics()
+    assert (m.dead_lettered_total, sum(m.ready.values())) == (1, 0)

@@ -48,6 +48,7 @@ from .models import (
 from .service import QueueService
 
 MAX_BODY_BYTES = 2 * 1024 * 1024  # a JSON-escaped 256 KiB payload fits with room to spare
+_LOG_ESCAPES = {c: f"\\x{c:02x}" for c in [*range(0x20), *range(0x7F, 0xA0)] if c != 0x0A}
 POLL_SLICE = 0.25  # seconds; a long poll checks this often whether its client hung up
 
 _STATUS = [  # checked in order, so subclasses come before their parents
@@ -249,7 +250,10 @@ class Handler(BaseHTTPRequestHandler):
             super().log_message(format, *args)
 
     def log_error(self, format: str, *args: object) -> None:  # noqa: A002
-        sys.stderr.write(f"{self.address_string()} - {format % args}\n")  # errors print even when quiet
+        # Errors print even when quiet. Control characters from the request (e.g. ESC in a query
+        # string) are escaped so they can't forge log lines or drive the terminal; tracebacks keep "\n".
+        message = (format % args).translate(_LOG_ESCAPES)
+        sys.stderr.write(f"{self.address_string()} - {message}\n")
 
 
 def make_server(service: QueueService, host: str = "127.0.0.1", port: int = 8080, quiet: bool = True) -> ThreadingHTTPServer:

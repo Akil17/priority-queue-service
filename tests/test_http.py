@@ -206,3 +206,34 @@ def test_unexpected_errors_return_500_and_are_logged(api, monkeypatch, capsys):
     status, err = api("GET", "/queues")
     assert (status, err["error"]) == (500, "InternalError")
     assert "RuntimeError: kaboom" in capsys.readouterr().err
+
+
+def test_long_poll_over_http_returns_a_message_that_arrives_mid_wait(api):
+    api("POST", "/queues", {"name": "jobs"})
+    got = []
+
+    def consume():
+        start = time.monotonic()
+        status, d = api("POST", "/queues/jobs/dequeue", {"wait_seconds": 2})
+        got.append((status, d["payload"], time.monotonic() - start))
+
+    t = threading.Thread(target=consume, daemon=True)
+    t.start()
+    time.sleep(0.6)
+    api("POST", "/queues/jobs/messages", {"payload": "late"})
+    t.join(10)
+    status, payload, waited = got[0]
+    assert (status, payload) == (200, "late") and 0.5 < waited < 1.5
+
+
+def test_control_characters_from_the_request_are_escaped_in_the_error_log(api, monkeypatch, capsys):
+    def boom():
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(api.service, "list_queues", boom)
+    sock = socket.create_connection(("127.0.0.1", api.port))
+    sock.sendall(b"GET /queues?x=\x1b[2J\x07 HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+    assert sock.recv(100).startswith(b"HTTP/1.1 500")
+    sock.close()
+    err = capsys.readouterr().err
+    assert "\\x1b[2J\\x07" in err and "\x1b" not in err and "\x07" not in err
