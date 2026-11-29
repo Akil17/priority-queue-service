@@ -1,4 +1,4 @@
-"""Measure memory per message and throughput of pqs.Queue (no HTTP).
+"""Measure memory per message, throughput, and the cost of many leases running out at once, for pqs.Queue (no HTTP).
 
     python3 -m bench.measure
 
@@ -81,6 +81,30 @@ def threads(producers: int = 4, consumers: int = 4, per_producer: int = 10_000, 
     return acked[0] / elapsed, acked[0], total
 
 
+class _Clock:
+    """A clock moved by hand, so every lease can run out at the same moment."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def timeout_burst(n: int = 100_000) -> float:
+    """Seconds the next call takes after n leases ran out together: it puts all n back in line first."""
+    clock = _Clock()
+    q = Queue("burst", QueueConfig(visibility_timeout=30), clock)
+    for i in range(n):
+        q.enqueue("x", Priority(i % 3))
+    for _ in range(n):
+        q.dequeue()
+    clock.now += 31  # past every lease deadline
+    start = time.perf_counter()
+    q.metrics()
+    return time.perf_counter() - start
+
+
 def main() -> None:
     print(f"Python {platform.python_version()} on {platform.machine()}")
     print(f"memory per waiting message, 1 KiB payload: {memory_per_message():,.0f} bytes")
@@ -89,6 +113,8 @@ def main() -> None:
     print(f"4 producers + 4 long-polling consumers:   {rate:,.0f} msgs/s ({done:,}/{total:,})")
     rate, done, total = threads(per_producer=500, spin=True, limit=30)
     print(f"4 producers + 4 spinning consumers:       {rate:,.0f} msgs/s ({done:,}/{total:,})")
+    for n in (100_000, 400_000):
+        print(f"{n:,} leases run out together, next call takes: {timeout_burst(n) * 1000:,.0f} ms")
 
 
 if __name__ == "__main__":
