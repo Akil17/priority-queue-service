@@ -43,16 +43,17 @@ class Model:
         }
 
     def settle(self, now):
-        for m in [m for m in self.msgs.values() if m["state"] == "in_flight" and m["deadline"] <= now]:
-            self.fail(m, now, "timeout")
+        expired_leases = [m for m in self.msgs.values() if m["state"] == "in_flight" and m["deadline"] <= now]
+        for m in expired_leases:
+            self.fail(m, m["deadline"], "timeout")  # the failure happened at the deadline
         for m in [m for m in self.msgs.values() if m["state"] == "ready"]:
             if m["expires_at"] is not None and m["expires_at"] <= now:
                 del self.msgs[m["id"]]
                 self.expired += 1
 
-    def fail(self, m, now, reason):
+    def fail(self, m, at, reason):
         del self.msgs[m["id"]]
-        if m["expires_at"] is not None and m["expires_at"] <= now:
+        if m["expires_at"] is not None and m["expires_at"] <= at:
             self.expired += 1
             return "expired"
         if m["redeliveries"] >= self.max_redeliveries:

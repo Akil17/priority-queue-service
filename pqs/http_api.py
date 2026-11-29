@@ -21,13 +21,19 @@ from __future__ import annotations
 import base64
 import dataclasses
 import json
+import math
 import re
+import select
+import socket
+import sys
+import time
 import traceback
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from .models import (
+    MAX_WAIT_SECONDS,
     DeadLetter,
     Delivery,
     InvalidArgument,
@@ -42,6 +48,7 @@ from .models import (
 from .service import QueueService
 
 MAX_BODY_BYTES = 2 * 1024 * 1024  # a JSON-escaped 256 KiB payload fits with room to spare
+POLL_SLICE = 0.25  # seconds; a long poll checks this often whether its client hung up
 
 _STATUS = [  # checked in order, so subclasses come before their parents
     (PayloadTooLarge, HTTPStatus.REQUEST_ENTITY_TOO_LARGE),
@@ -117,6 +124,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "InternalError", "message": "unexpected server error"})
 
     def _read_body(self) -> dict:
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            self.close_connection = True  # the chunks would otherwise be read as the next request
+            raise _HttpError(HTTPStatus.LENGTH_REQUIRED, "send a Content-Length; chunked bodies are not supported")
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -163,7 +173,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _h_dead_letters(self, queue: str, query: dict, **_: object) -> None:
         raw = query.get("limit", ["100"])[0]
-        if not raw.isdigit():
+        if not (raw.isascii() and raw.isdigit()):
             raise InvalidArgument("limit must be a positive integer")
         letters = self.service.dead_letters(queue, int(raw))
         self._send_json(HTTPStatus.OK, {"dead_letters": [_dead_letter_json(d) for d in letters]})
@@ -177,7 +187,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _h_dequeue(self, body: dict, queue: str, **_: object) -> None:
         _only(body, {"wait_seconds"})
-        delivery = self.service.dequeue(queue, body.get("wait_seconds", 0.0))
+        delivery = self._long_poll(queue, body.get("wait_seconds", 0.0))
         if delivery is None:
             self._send(HTTPStatus.NO_CONTENT, b"", None)
         else:
@@ -194,6 +204,31 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send_json(HTTPStatus.OK, {"outcome": self.service.nack(queue, message_id, receipt)})
 
+    def _long_poll(self, queue: str, wait: object):
+        """Dequeue, waiting in slices of at most POLL_SLICE seconds and stopping early if the client hung up.
+
+        Without this, a client that gave up mid-wait would still be handed the next message, which
+        then sits hidden until its lease runs out and uses up one of its attempts. A client that
+        hangs up less than one slice before a message arrives can still be leased it; the lease
+        timeout covers that, as with SQS long polling.
+        """
+        valid = isinstance(wait, (int, float)) and not isinstance(wait, bool) and math.isfinite(wait)
+        if not valid or not 0 <= wait <= MAX_WAIT_SECONDS:
+            raise InvalidArgument(f"wait_seconds must be between 0 and {MAX_WAIT_SECONDS}")
+        give_up_at = time.monotonic() + wait
+        while True:
+            remaining = max(give_up_at - time.monotonic(), 0.0)
+            delivery = self.service.dequeue(queue, min(remaining, POLL_SLICE))
+            if delivery is not None or remaining <= POLL_SLICE or self._client_gone():
+                return delivery
+
+    def _client_gone(self) -> bool:
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except OSError:
+            return True
+
     # ----- responses -----
 
     def _send_json(self, status: HTTPStatus, obj: object) -> None:
@@ -204,12 +239,17 @@ class Handler(BaseHTTPRequestHandler):
         if content_type:
             self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
+        if self.close_connection:
+            self.send_header("Connection", "close")  # tell the client we are hanging up
         self.end_headers()
         self.wfile.write(data)
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002 (stdlib signature)
         if not self.quiet:
             super().log_message(format, *args)
+
+    def log_error(self, format: str, *args: object) -> None:  # noqa: A002
+        sys.stderr.write(f"{self.address_string()} - {format % args}\n")  # errors print even when quiet
 
 
 def make_server(service: QueueService, host: str = "127.0.0.1", port: int = 8080, quiet: bool = True) -> ThreadingHTTPServer:

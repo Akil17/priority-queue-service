@@ -271,3 +271,40 @@ def test_bad_ttl_is_rejected(make_queue, ttl):
 def test_bad_wait_is_rejected(make_queue, wait):
     with pytest.raises(InvalidArgument):
         make_queue().dequeue(wait_seconds=wait)
+
+
+# ----- found in review: outcomes must not depend on when anyone looks -----
+
+
+@pytest.mark.parametrize("look_after", [2, 20])
+def test_timeout_outcome_does_not_depend_on_when_anyone_looks(make_queue, clock, look_after):
+    # The lease ends at +1, nine seconds before the TTL, so this is a failed delivery:
+    # dead-lettered, whether the next call comes at +2 or at +20.
+    q = make_queue(visibility_timeout=1, max_redeliveries=0)
+    q.enqueue("poison", ttl_seconds=10)
+    q.dequeue()
+    clock.advance(look_after)
+    m = q.metrics()
+    assert (m.dead_lettered_total, m.expired_total, m.dead_letters) == (1, 0, 1)
+
+
+def test_requeued_message_can_then_expire_while_waiting(make_queue, clock):
+    q = make_queue(visibility_timeout=1, max_redeliveries=5)
+    q.enqueue("job", ttl_seconds=10)
+    q.dequeue()
+    clock.advance(20)  # lease failed at +1 (requeued), TTL passed at +10 while it waited
+    m = q.metrics()
+    assert (m.redelivered_total["timeout"], m.expired_total, sum(m.ready.values())) == (1, 1, 0)
+
+
+def test_dead_letters_applies_due_timeouts_itself(make_queue, clock):
+    q = make_queue(visibility_timeout=1, max_redeliveries=0)
+    mid = q.enqueue("job")
+    q.dequeue()
+    clock.advance(1)
+    assert [d.message_id for d in q.dead_letters()] == [mid]  # no other call needed first
+
+
+def test_text_that_is_not_valid_unicode_is_rejected(make_queue):
+    with pytest.raises(InvalidArgument):
+        make_queue().enqueue("\ud800")

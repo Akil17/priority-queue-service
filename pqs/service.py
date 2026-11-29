@@ -30,7 +30,7 @@ class QueueService:
 
     # ----- admin -----
 
-    def create_queue(self, name: str, **settings: object) -> QueueConfig:
+    def create_queue(self, name: str, /, **settings: object) -> QueueConfig:
         """Create a queue. settings: visibility_timeout, max_redeliveries, max_payload_bytes, max_dead_letters."""
         if not isinstance(name, str) or not QUEUE_NAME_RE.match(name):
             raise InvalidArgument("queue name must be 1-80 characters: letters, digits, '_', '-', '.'")
@@ -44,7 +44,7 @@ class QueueService:
             self._queues[name] = Queue(name, config, self._clock)
         return config
 
-    def configure_queue(self, name: str, **changes: object) -> QueueConfig:
+    def configure_queue(self, name: str, /, **changes: object) -> QueueConfig:
         return self.queue(name).configure(**changes)
 
     def queue(self, name: str) -> Queue:

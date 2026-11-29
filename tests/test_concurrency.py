@@ -213,3 +213,25 @@ def test_a_waiting_dequeue_does_not_block_other_calls():
     assert time.monotonic() - start < 0.5
     waiter.join(JOIN_LIMIT)
     assert not waiter.is_alive()
+
+
+def test_second_waiter_gets_the_redelivery_when_the_lease_runs_out():
+    # Found in review: both waiters slept before any lease existed, so the second one used to
+    # sleep its whole wait (5 s) instead of waking when the first consumer's lease ran out.
+    q = Queue("jobs", QueueConfig(visibility_timeout=0.3))
+    got = []
+    lock = threading.Lock()
+
+    def consume():
+        d = q.dequeue(wait_seconds=5)  # takes one message and never acks it
+        with lock:
+            got.append((time.monotonic(), d.attempt))
+
+    def produce():
+        time.sleep(0.1)
+        q.enqueue("job")
+
+    run_all([consume, consume, produce])
+    (t1, a1), (t2, a2) = sorted(got)
+    assert (a1, a2) == (1, 2)
+    assert 0.25 < t2 - t1 < 1.5

@@ -2,6 +2,8 @@
 
 import http.client
 import json
+import socket
+import time
 import threading
 import urllib.error
 import urllib.request
@@ -35,6 +37,7 @@ def api():
 
     call.clock = clock
     call.port = server.server_address[1]
+    call.service = service
     yield call
     server.shutdown()
     server.server_close()
@@ -150,3 +153,56 @@ def test_bad_content_length_is_rejected_without_reading(api, length):
     resp = conn.getresponse()
     assert (resp.status, json.loads(resp.read())["error"]) == (400, "Bad Request")
     conn.close()
+
+
+# ----- found in review -----
+
+
+@pytest.mark.parametrize(
+    "method, path, body",
+    [
+        ("PATCH", "/queues/jobs", {"name": "x"}),
+        ("POST", "/queues", {"name": "a", "self": 1}),
+        ("POST", "/queues/jobs/messages", {"payload": "\ud800"}),
+        ("GET", "/queues/jobs/dead-letters?limit=%C2%B2", None),
+    ],
+)
+def test_odd_inputs_get_400_not_500(api, method, path, body):
+    api("POST", "/queues", {"name": "jobs"})
+    status, err = api(method, path, body)
+    assert (status, err["error"]) == (400, "InvalidArgument")
+
+
+def test_chunked_body_is_refused_and_the_connection_closed(api):
+    api("POST", "/queues", {"name": "jobs"})
+    conn = http.client.HTTPConnection("127.0.0.1", api.port, timeout=10)
+    conn.request("POST", "/queues/jobs/messages", body=iter([b'{"payload": "x"}']), encode_chunked=True,
+                 headers={"Transfer-Encoding": "chunked"})
+    resp = conn.getresponse()
+    assert resp.status == 411
+    assert resp.getheader("Connection") == "close"
+    conn.close()
+    assert api("GET", "/queues/jobs/metrics")[1]["enqueued_total"]["MEDIUM"] == 0
+
+
+def test_a_client_that_hangs_up_mid_wait_is_not_given_a_message(api):
+    api("POST", "/queues", {"name": "jobs"})
+    sock = socket.create_connection(("127.0.0.1", api.port))
+    body = b'{"wait_seconds": 10}'
+    sock.sendall(b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+    time.sleep(0.2)
+    sock.close()  # gave up waiting
+    time.sleep(0.8)  # the server notices at the end of its current wait slice (0.25 s)
+    api("POST", "/queues/jobs/messages", {"payload": "x"})
+    status, d = api("POST", "/queues/jobs/dequeue", {})
+    assert (status, d["attempt"]) == (200, 1)
+
+
+def test_unexpected_errors_return_500_and_are_logged(api, monkeypatch, capsys):
+    def boom():
+        raise RuntimeError("kaboom")
+
+    monkeypatch.setattr(api.service, "list_queues", boom)
+    status, err = api("GET", "/queues")
+    assert (status, err["error"]) == (500, "InternalError")
+    assert "RuntimeError: kaboom" in capsys.readouterr().err

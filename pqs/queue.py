@@ -103,7 +103,7 @@ class Queue:
     def config(self) -> QueueConfig:
         return self._config
 
-    def configure(self, **changes: object) -> QueueConfig:
+    def configure(self, /, **changes: object) -> QueueConfig:
         """Change settings. New values apply to the next dequeue or failure; current leases keep their deadlines."""
         with self._lock:
             try:
@@ -207,6 +207,7 @@ class Queue:
         if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
             raise InvalidArgument("limit must be a positive integer")
         with self._lock:
+            self._housekeep(self._clock())
             return list(itertools.islice(self._dead.values(), limit))
 
     def metrics(self) -> QueueMetrics:
@@ -265,10 +266,11 @@ class Queue:
     def _housekeep(self, now: float) -> None:
         """Apply every time-based change that is due."""
         while self._leases and self._leases[0][0] <= now:
-            _, _, delivery, message_id = heapq.heappop(self._leases)
+            deadline, _, delivery, message_id = heapq.heappop(self._leases)
             msg = self._messages.get(message_id)
             if msg is not None and msg.state is State.IN_FLIGHT and msg.deliveries == delivery:
-                self._fail(msg, now, "timeout")
+                # The failure happened at the deadline, so the outcome doesn't depend on when we look.
+                self._fail(msg, deadline, "timeout")
         while self._expiry and self._expiry[0][0] <= now:
             _, _, message_id = heapq.heappop(self._expiry)
             msg = self._messages.get(message_id)
@@ -280,11 +282,11 @@ class Queue:
             # An in-flight message past its TTL is handled when its lease ends (see _fail).
         self._compact()
 
-    def _fail(self, msg: _Message, now: float, reason: str) -> str:
-        """A delivery failed: the lease ran out, or the consumer sent a nack."""
+    def _fail(self, msg: _Message, at: float, reason: str) -> str:
+        """A delivery failed at time `at`: the lease deadline for a timeout, the call time for a nack."""
         self._in_flight -= 1
         msg.receipt = None
-        if msg.expires_at is not None and msg.expires_at <= now:
+        if msg.expires_at is not None and msg.expires_at <= at:
             del self._messages[msg.id]
             self._expired_total += 1
             return "expired"
@@ -308,6 +310,9 @@ class Queue:
         deadline = now + self._config.visibility_timeout
         heapq.heappush(self._leases, (deadline, msg.seq, msg.deliveries, msg.id))
         self._in_flight += 1
+        # A waiter that went to sleep before this lease existed doesn't know its deadline. Wake one
+        # so it re-caps its sleep; it hands the same signal on when it takes the message later.
+        self._wakeup.notify()
         return Delivery(msg.id, msg.payload, msg.priority, receipt, msg.deliveries)
 
     def _held(self, message_id: str, receipt: str | None) -> _Message:
@@ -387,7 +392,10 @@ class Queue:
 
 def _check_payload(payload: object) -> tuple[bytes | str, int]:
     if isinstance(payload, str):
-        return payload, len(payload.encode("utf-8"))
+        try:
+            return payload, len(payload.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise InvalidArgument("payload text must be valid Unicode (no lone surrogates)") from None
     if isinstance(payload, (bytes, bytearray, memoryview)):
         data = bytes(payload)  # copy, so the caller can't change it after enqueue
         return data, len(data)

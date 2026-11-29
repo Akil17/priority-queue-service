@@ -8,7 +8,7 @@ There are no runtime dependencies. The tests need `pytest`. Requires Python 3.11
 
 ```bash
 python3 -m pip install pytest      # only needed for the tests
-python3 -m pytest                  # 410 tests, about 4 s
+python3 -m pytest                  # 425 tests, about 6 s
 python3 -m stubs.demo              # producers + randomly crashing consumers, then checks nothing was lost
 
 python3 -m pqs --port 8080         # HTTP service
@@ -30,7 +30,7 @@ curl -s localhost:8080/metrics
 | Dead letters | `dead_letters(name, limit=100)` | `GET /queues/{q}/dead-letters?limit=N` |
 | Metrics | `metrics(name)` (JSON snapshot), `prometheus()` | `GET /queues/{q}/metrics`, `GET /metrics` |
 
-A `Delivery` carries `message_id`, `payload`, `priority`, `receipt` (identifies this particular delivery) and `attempt` (1 on first delivery). `wait_seconds` (up to 20) turns dequeue into a long poll. Errors map to HTTP as follows: bad input is 400, a payload that is too large is 413, an unknown queue or message is 404, and a duplicate queue or an expired lease is 409.
+A `Delivery` carries `message_id`, `payload`, `priority`, `receipt` (identifies this particular delivery) and `attempt` (1 on first delivery). `wait_seconds` (up to 20) turns dequeue into a long poll. Errors map to HTTP as follows: bad input is 400, a payload that is too large is 413, an unknown queue or message is 404, and a duplicate queue or an expired lease is 409. Request bodies need a `Content-Length`; chunked bodies get 411.
 
 ## Assumptions
 
@@ -43,7 +43,7 @@ I sent the open questions to the team. Until I hear back, these are the rules, e
    - Without a receipt the service cannot tell the original consumer from the one now holding the message, so an id-only late ack is accepted while anyone holds it. Passing the receipt closes that gap.
    - To change: `Queue._held`.
 4. **The retry limit counts redeliveries.** With `max_redeliveries = N`, a message is delivered at most N + 1 times. The failure after the last allowed redelivery moves it to the dead-letter store. A failure is a lease running out or a nack. To change: `Queue._fail`.
-5. **A message whose TTL passes is deleted and counted** (`pq_expired_total`), not dead-lettered. The dead-letter store is for messages that failed processing and need someone to look at them; an expired message is one the producer said is useless after that time. If its TTL passes while it is in flight, the consumer can still ack it. If that delivery then fails, the message expires instead of being retried. To change: `Queue._fail` and `Queue._housekeep`.
+5. **A message whose TTL passes is deleted and counted** (`pq_expired_total`), not dead-lettered. The dead-letter store is for messages that failed processing and need someone to look at them; an expired message is one the producer said is useless after that time. If its TTL passes while it is in flight, the consumer can still ack it. If that delivery then fails, the message expires instead of being retried. A lease that runs out counts as failing at its deadline, not when the service next looks, so the outcome (retry, dead-letter or expire) never depends on when the next call happens. To change: `Queue._fail` and `Queue._housekeep`.
 6. TTL is relative (`ttl_seconds`) and measured on a monotonic clock, so wall-clock changes don't affect it.
 
 ## Design
@@ -76,7 +76,8 @@ enqueue -> READY --dequeue--> IN_FLIGHT --ack--> deleted
 - **One lock per queue.** A dequeue changes the ready heaps, the lease heap and several counters together, and one lock keeps them consistent with little code to reason about. Different queues never share a lock. The service's own lock covers only creating and finding queues.
 - **Why not finer locks.** CPython's global interpreter lock caps a single queue anyway. Measured on my machine with no HTTP: about 320,000 enqueue→dequeue→ack cycles per second on one thread, and about 60,000 with 4 producers and 4 consumers. Splitting the lock would add risk without adding throughput here. The real way to scale is more queues, or partitions (see below).
 - **No background threads.** Every public method starts with `_housekeep(now)`, which returns expired leases to the line, dead-letters or expires what is due, and compacts heaps. State is therefore correct whenever anyone looks at it, including a metrics scrape on an idle queue. Tests can drive time with a fake clock.
-- **Long-poll dequeue** waits on a condition variable and is woken by enqueues and requeues. With no background thread to wake it when a lease runs out, a waiter sleeps no longer than the next lease deadline.
+- **Long-poll dequeue** waits on a condition variable and is woken by enqueues and requeues. With no background thread to wake it when a lease runs out, a waiter sleeps no longer than the next lease deadline. Each new lease also wakes one waiter, so a waiter that went to sleep before that lease existed learns its deadline.
+- **Over HTTP**, a long poll waits in 0.25 s slices and stops if the client hung up, so a client that gave up isn't handed the next message.
 - **Ids are made outside the lock.** `uuid4` makes a system call, which releases the interpreter lock. While measuring, I found that consumers spinning on an empty queue made producers 400× slower, because each producer then waited a full switch interval to get the interpreter lock back. That is why dequeue blocks instead of returning immediately in a loop, and why the consumer stubs long-poll.
 
 ### Delivery guarantee
@@ -110,7 +111,7 @@ At-least-once. A message leaves the service only by being acked, dead-lettered, 
   - Long-poll wake-ups: on enqueue, at a lease deadline, with no lost wake-ups across 5 waiters.
   - Every thread joins with a time limit, so a deadlock fails the test instead of hanging the run.
 - **Invariant checker** (`Queue.check_invariants`): runs after every fake-clock test and during the concurrency tests. It checks counts against stored messages, one heap entry per ready message, a lease entry for every in-flight message, and enqueued = ready + in flight + acked + dead + expired.
-- **Do the tests catch bugs?** I planted 8 bugs one at a time, and the suite caught every one:
+- **Do the tests catch bugs?** I planted 10 bugs one at a time, and the suite caught every one:
   - redelivery goes to the back of the line
   - `<` instead of `<=` at the deadline
   - the retry limit off by one
@@ -119,8 +120,15 @@ At-least-once. A message leaves the service only by being acked, dead-lettered, 
   - no wake-up at the lease deadline
   - the timeout check skipped on dequeue
   - no notify on enqueue
+  - a timeout judged at the time of the next call instead of at the lease deadline
+  - no wake-up when a lease is created
 - **HTTP** (`test_http.py`): a real server on a free port; routes, status codes, bad JSON and oversized bodies.
 - **Repeats:** the full suite was run 20 times in a row to catch flaky timing.
+- **Independent review:** a separate AI reviewer was given only the brief and the code. It found 4 problems; none of them lost or corrupted a message, and each now has a regression test:
+  - a second waiting consumer slept through a lease running out
+  - whether a message ended up dead-lettered or expired depended on when the next call came
+  - `dead_letters()` skipped the timeout check
+  - some HTTP inputs got 500 instead of 400, and a chunked body broke the connection
 
 ## Scaling, durability and node failure
 
@@ -161,6 +169,10 @@ For rates, a day is about 100,000 seconds. So 1 million messages a day is only a
 - A durable version adds a group-commit flush (a few ms) and one replication round trip within the region (about 1 ms, an estimate).
 - Long-poll time is waiting, not latency, so it is left out.
 - The stdlib HTTP server is the weak spot. A production server would use an async or compiled HTTP or gRPC stack.
+
+**Known limits of this version.**
+- A client that hangs up less than 0.25 s before a message arrives can still be leased it. The message comes back after its visibility timeout, and that attempt counts, as with SQS long polling.
+- The HTTP server uses one thread per open connection, so thousands of idle long polls mean thousands of threads.
 
 ## What I would add with more time
 

@@ -62,3 +62,13 @@ def test_service_calls_reach_the_queue():
     svc.ack("jobs", mid, d.receipt)
     assert svc.metrics("jobs").acked_total["HIGH"] == 1
     assert [m.queue for m in svc.all_metrics()] == ["jobs"]
+
+
+@pytest.mark.parametrize("settings", [{"name": "x"}, {"self": 1}])
+def test_setting_names_that_clash_with_parameters_are_rejected_cleanly(settings):
+    svc = QueueService()
+    with pytest.raises(InvalidArgument):
+        svc.create_queue("jobs", **settings)
+    svc.create_queue("jobs")
+    with pytest.raises(InvalidArgument):
+        svc.configure_queue("jobs", **settings)
