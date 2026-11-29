@@ -44,16 +44,17 @@ class QueueConfig:
     max_redeliveries: int = 5  # returns to the line after a failure; one more failure -> dead-letter
     max_payload_bytes: int = 256 * 1024
     max_dead_letters: int = 10_000  # oldest dead letter is dropped (and counted) past this
+    max_messages: int = 1_000_000  # ready + in flight; enqueue is refused (QueueFull) at this many
 
     def __post_init__(self) -> None:
         if not _is_positive_number(self.visibility_timeout):
             raise InvalidArgument("visibility_timeout must be a positive number of seconds")
-        for name in ("max_redeliveries", "max_payload_bytes", "max_dead_letters"):
+        for name in ("max_redeliveries", "max_payload_bytes", "max_dead_letters", "max_messages"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                 raise InvalidArgument(f"{name} must be a non-negative integer")
-        if self.max_payload_bytes == 0 or self.max_dead_letters == 0:
-            raise InvalidArgument("max_payload_bytes and max_dead_letters must be at least 1")
+        if self.max_payload_bytes == 0 or self.max_dead_letters == 0 or self.max_messages == 0:
+            raise InvalidArgument("max_payload_bytes, max_dead_letters and max_messages must be at least 1")
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,7 @@ class QueueMetrics:
     dead_lettered_total: int
     dead_letters_dropped_total: int
     expired_total: int
+    rejected_total: int  # enqueues refused because the queue was full
     enqueue_rate_per_second: float  # over the last 60 seconds
     ack_rate_per_second: float
     config: QueueConfig = field(repr=False, default_factory=QueueConfig)
@@ -104,6 +106,10 @@ class InvalidArgument(QueueError, ValueError):
 
 class PayloadTooLarge(InvalidArgument):
     pass
+
+
+class QueueFull(QueueError):
+    """The queue holds max_messages (ready + in flight); a slot frees when one is acked, expires or is dead-lettered."""
 
 
 class QueueNotFound(QueueError, LookupError):

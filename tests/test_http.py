@@ -84,6 +84,14 @@ def test_prometheus_endpoint(api):
     assert 'pq_messages_ready{queue="jobs",priority="LOW"} 1' in text
 
 
+def test_a_full_queue_answers_429(api):
+    api("POST", "/queues", {"name": "jobs", "max_messages": 1})
+    assert api("POST", "/queues/jobs/messages", {"payload": "x"})[0] == 201
+    status, err = api("POST", "/queues/jobs/messages", {"payload": "y"})
+    assert (status, err["error"]) == (429, "QueueFull")
+    assert api("GET", "/queues/jobs/metrics")[1]["rejected_total"] == 1
+
+
 def test_admin_routes(api):
     api("POST", "/queues", {"name": "b"})
     api("POST", "/queues", {"name": "a"})

@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from pqs import InvalidArgument, LeaseExpired, MessageNotFound, PayloadTooLarge, StaleReceipt
+from pqs import InvalidArgument, LeaseExpired, MessageNotFound, PayloadTooLarge, QueueFull, StaleReceipt
 
 # ----- visibility timeout -----
 
@@ -209,6 +209,86 @@ def test_failed_message_past_its_ttl_expires_instead_of_retrying(make_queue, clo
     assert q.dequeue() is None
     m = q.metrics()
     assert (m.expired_total, m.dead_lettered_total, m.in_flight) == (1, 0, 0)
+
+
+# ----- size limit -----
+
+
+def test_enqueue_at_the_limit_is_refused_and_counted(make_queue):
+    q = make_queue(max_messages=2)
+    q.enqueue("a")
+    q.enqueue("b")
+    with pytest.raises(QueueFull):
+        q.enqueue("c")  # exactly at the limit
+    m = q.metrics()
+    assert (m.ready["MEDIUM"], m.enqueued_total["MEDIUM"], m.rejected_total) == (2, 2, 1)
+
+
+def test_in_flight_messages_count_toward_the_limit(make_queue):
+    q = make_queue(max_messages=2)
+    q.enqueue("a")
+    q.enqueue("b")
+    q.dequeue()
+    q.dequeue()
+    with pytest.raises(QueueFull):
+        q.enqueue("c")
+    assert q.metrics().in_flight == 2
+
+
+@pytest.mark.parametrize("how", ["ack", "dead-letter"])
+def test_settling_a_message_frees_one_slot(make_queue, how):
+    q = make_queue(max_redeliveries=0, max_messages=2)
+    q.enqueue("a")
+    q.enqueue("b")
+    d = q.dequeue()
+    if how == "ack":
+        q.ack(d.message_id)
+    else:
+        assert q.nack(d.message_id) == "dead_lettered"
+    q.enqueue("c")
+    with pytest.raises(QueueFull):
+        q.enqueue("d")
+
+
+@pytest.mark.parametrize("how", ["ttl", "timeout"])
+def test_a_message_that_just_expired_or_was_dead_lettered_frees_its_slot(make_queue, clock, how):
+    # enqueue applies due changes before it checks the limit. No other call runs between the clock
+    # moving and this enqueue, so checking first would count a message that is already gone.
+    q = make_queue(visibility_timeout=5, max_redeliveries=0, max_messages=1)
+    q.enqueue("old", ttl_seconds=5 if how == "ttl" else None)
+    if how == "timeout":
+        q.dequeue()  # never acked; with no redeliveries left it is dead-lettered at its deadline
+    clock.advance(5)
+    q.enqueue("new")
+    m = q.metrics()
+    assert (m.ready["MEDIUM"], m.rejected_total) == (1, 0)
+    assert (m.expired_total, m.dead_lettered_total) == ((1, 0) if how == "ttl" else (0, 1))
+
+
+def test_lowering_the_limit_keeps_stored_messages_and_refuses_new_ones(make_queue):
+    q = make_queue(max_messages=10)
+    for payload in "abc":
+        q.enqueue(payload)
+    a = q.dequeue()
+    q.configure(max_messages=2)
+    m = q.metrics()
+    assert (m.ready["MEDIUM"], m.in_flight) == (2, 1)  # nothing was dropped
+    with pytest.raises(QueueFull):
+        q.enqueue("x")
+    q.ack(a.message_id)  # 2 left: still at the new limit
+    with pytest.raises(QueueFull):
+        q.enqueue("x")
+    q.ack(q.dequeue().message_id)  # b
+    q.enqueue("d")
+    assert [q.dequeue().payload, q.dequeue().payload] == ["c", "d"]
+
+
+@pytest.mark.parametrize("value", [0, -1, 2.5, True, None])
+def test_bad_size_limits_are_rejected_and_the_old_one_kept(make_queue, value):
+    q = make_queue(max_messages=5)
+    with pytest.raises(InvalidArgument):
+        q.configure(max_messages=value)
+    assert q.config.max_messages == 5
 
 
 # ----- settings -----

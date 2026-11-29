@@ -2,7 +2,9 @@
 
 import re
 
-from pqs import QueueMetrics, QueueService
+import pytest
+
+from pqs import QueueFull, QueueMetrics, QueueService
 from pqs.metrics import RateWindow, render_prometheus
 
 
@@ -106,7 +108,21 @@ def test_prometheus_label_values_are_escaped():
         dead_lettered_total=0,
         dead_letters_dropped_total=0,
         expired_total=0,
+        rejected_total=0,
         enqueue_rate_per_second=0.0,
         ack_rate_per_second=0.0,
     )
     assert 'pq_messages_in_flight{queue="we\\"ird\\\\name"} 0' in render_prometheus([m])
+
+
+def test_refused_enqueues_are_counted(make_queue):
+    q = make_queue(max_messages=1)
+    q.enqueue("a")
+    for _ in range(3):
+        with pytest.raises(QueueFull):
+            q.enqueue("b")
+    m = q.metrics()
+    assert (m.rejected_total, sum(m.enqueued_total.values())) == (3, 1)
+    text = render_prometheus([m])
+    assert "# TYPE pq_enqueue_rejected_total counter" in text
+    assert 'pq_enqueue_rejected_total{queue="test"} 3' in text

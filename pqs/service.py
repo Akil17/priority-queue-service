@@ -31,7 +31,7 @@ class QueueService:
     # ----- admin -----
 
     def create_queue(self, name: str, /, **settings: object) -> QueueConfig:
-        """Create a queue. settings: visibility_timeout, max_redeliveries, max_payload_bytes, max_dead_letters."""
+        """Create a queue. settings: visibility_timeout, max_redeliveries, max_payload_bytes, max_dead_letters, max_messages."""
         if not isinstance(name, str) or not QUEUE_NAME_RE.match(name):
             raise InvalidArgument("queue name must be 1-80 characters: letters, digits, '_', '-', '.'")
         try:

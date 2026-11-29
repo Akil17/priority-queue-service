@@ -42,6 +42,7 @@ _METRICS = [
     ("pq_dead_letter_messages", "gauge", "Messages currently held in the dead-letter store."),
     ("pq_oldest_message_age_seconds", "gauge", "Age of the oldest ready (not in flight, not expired) message."),
     ("pq_enqueued_total", "counter", "Messages enqueued. Throughput: rate(pq_enqueued_total[1m])."),
+    ("pq_enqueue_rejected_total", "counter", "Enqueues refused because the queue was full."),
     ("pq_acked_total", "counter", "Messages acknowledged. Throughput: rate(pq_acked_total[1m])."),
     ("pq_redelivered_total", "counter", "Messages returned to the line after a failure, by reason."),
     ("pq_dead_lettered_total", "counter", "Messages moved to the dead-letter store."),
@@ -63,6 +64,7 @@ def render_prometheus(snapshots: Iterable[QueueMetrics]) -> str:
         samples["pq_oldest_message_age_seconds"].append(f'{{queue="{q}"}} {m.oldest_ready_age_seconds:.3f}')
         for priority, count in m.enqueued_total.items():
             samples["pq_enqueued_total"].append(f'{{queue="{q}",priority="{priority}"}} {count}')
+        samples["pq_enqueue_rejected_total"].append(f'{{queue="{q}"}} {m.rejected_total}')
         for priority, count in m.acked_total.items():
             samples["pq_acked_total"].append(f'{{queue="{q}",priority="{priority}"}} {count}')
         for reason, count in m.redelivered_total.items():

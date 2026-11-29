@@ -37,6 +37,7 @@ from .models import (
     PayloadTooLarge,
     Priority,
     QueueConfig,
+    QueueFull,
     QueueMetrics,
     StaleReceipt,
     State,
@@ -94,6 +95,7 @@ class Queue:
         self._dead_lettered_total = 0
         self._dead_dropped_total = 0
         self._expired_total = 0
+        self._rejected_total = 0  # enqueues refused because the queue was full
         self._enqueue_rate = RateWindow()
         self._ack_rate = RateWindow()
 
@@ -133,7 +135,10 @@ class Queue:
             if size > self._config.max_payload_bytes:
                 raise PayloadTooLarge(f"payload is {size} bytes; this queue allows {self._config.max_payload_bytes}")
             now = self._clock()
-            self._housekeep(now)
+            self._housekeep(now)  # first, so messages that just expired or were dead-lettered no longer count
+            if len(self._messages) >= self._config.max_messages:
+                self._rejected_total += 1
+                raise QueueFull(f"queue is full: it holds {len(self._messages)} messages; this queue allows {self._config.max_messages}")
             self._seq += 1
             expires_at = None if ttl_seconds is None else now + ttl_seconds
             msg = _Message(message_id, payload, priority, self._seq, now, expires_at)
@@ -233,6 +238,7 @@ class Queue:
                 dead_lettered_total=self._dead_lettered_total,
                 dead_letters_dropped_total=self._dead_dropped_total,
                 expired_total=self._expired_total,
+                rejected_total=self._rejected_total,
                 enqueue_rate_per_second=self._enqueue_rate.rate(now),
                 ack_rate_per_second=self._ack_rate.rate(now),
                 config=self._config,

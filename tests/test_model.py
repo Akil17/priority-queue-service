@@ -1,8 +1,9 @@
 """Random sequences of operations, checked step by step against a simple reference model.
 
 The model shares no code with the queue. It stores messages in a plain dict and finds the next
-one by sorting everything, which is slow but easy to see is right. Any difference in what
-dequeue returns, what ack/nack does, or what the metrics say fails the test with the seed.
+one by sorting everything, which is slow but easy to see is right. Any difference in whether
+enqueue is refused, what dequeue returns, what ack/nack does, or what the metrics say fails
+the test with the seed.
 """
 
 import math
@@ -15,15 +16,17 @@ from tests.conftest import FakeClock
 
 
 class Model:
-    def __init__(self, visibility_timeout, max_redeliveries):
+    def __init__(self, visibility_timeout, max_redeliveries, max_messages):
         self.vt = visibility_timeout
         self.max_redeliveries = max_redeliveries
+        self.max_messages = max_messages
         self.msgs = {}  # id -> dict
         self.arrivals = 0
         self.dead = set()
         self.enqueued = 0
         self.acked = 0
         self.expired = 0
+        self.rejected = 0
         self.redelivered = {"timeout": 0, "nack": 0}
 
     def add(self, message_id, priority, ttl, now):
@@ -41,6 +44,10 @@ class Model:
             "deadline": None,
             "receipt": None,
         }
+
+    def is_full(self, now):
+        self.settle(now)
+        return len(self.msgs) >= self.max_messages  # msgs holds only ready and in-flight messages
 
     def settle(self, now):
         expired_leases = [m for m in self.msgs.values() if m["state"] == "in_flight" and m["deadline"] <= now]
@@ -115,8 +122,10 @@ def test_queue_matches_the_model(seed):
     clock = FakeClock()
     vt = rng.choice([1.0, 5.0, 10.0])
     max_redeliveries = rng.choice([0, 1, 3])
-    q = Queue("model", QueueConfig(visibility_timeout=vt, max_redeliveries=max_redeliveries, max_dead_letters=10**6), clock)
-    model = Model(vt, max_redeliveries)
+    max_messages = rng.choice([1, 3, 10, 10**6])  # small limits, so refused enqueues happen often
+    config = QueueConfig(visibility_timeout=vt, max_redeliveries=max_redeliveries, max_dead_letters=10**6, max_messages=max_messages)
+    q = Queue("model", config, clock)
+    model = Model(vt, max_redeliveries, max_messages)
     deliveries = []
 
     for step in range(200):
@@ -125,7 +134,13 @@ def test_queue_matches_the_model(seed):
         if op < 0.30:
             priority = rng.choice(list(Priority))
             ttl = rng.choice([None, None, 1.0, 3.0, 7.0])
-            model.add(q.enqueue(f"m{step}", priority, ttl), priority, ttl, clock.now)
+            full = model.is_full(clock.now)
+            got = call(q.enqueue, f"m{step}", priority, ttl)
+            assert (got == "QueueFull") == full, where
+            if full:
+                model.rejected += 1
+            else:
+                model.add(got, priority, ttl, clock.now)
         elif op < 0.55:
             d = q.dequeue()
             expected = model.dequeue(clock.now)
@@ -156,6 +171,7 @@ def test_queue_matches_the_model(seed):
         assert sum(m.acked_total.values()) == model.acked, where
         assert (m.expired_total, m.dead_lettered_total) == (model.expired, len(model.dead)), where
         assert m.redelivered_total == model.redelivered, where
+        assert m.rejected_total == model.rejected, where
         assert math.isclose(m.oldest_ready_age_seconds, model.oldest_age(clock.now)), where
 
     assert {d.message_id for d in q.dead_letters(limit=10**6)} == model.dead
