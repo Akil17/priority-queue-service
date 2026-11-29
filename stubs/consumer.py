@@ -1,0 +1,67 @@
+"""HTTP consumer: python -m stubs.consumer [--url ...] [--queue jobs] [--workers 4] [--crash 0.1] [--idle-exit 3]
+
+Each worker long-polls, "processes" the message, and acks with its receipt. With --crash, a
+share of deliveries is dropped without an ack, to show redelivery after the visibility timeout.
+Exits after --idle-exit seconds with nothing to do.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import random
+import threading
+import time
+
+from .http_client import Client
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Consume and ack messages")
+    parser.add_argument("--url", default="http://127.0.0.1:8080")
+    parser.add_argument("--queue", default="jobs")
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--crash", type=float, default=0.0, help="share of deliveries dropped without ack")
+    parser.add_argument("--work-ms", type=float, default=1.0, help="pretend processing time")
+    parser.add_argument("--idle-exit", type=float, default=3.0)
+    args = parser.parse_args()
+
+    client = Client(args.url)
+    lock = threading.Lock()
+    stats: collections.Counter[str] = collections.Counter()
+
+    def work(k: int) -> None:
+        rng = random.Random(k)
+        idle_since = time.monotonic()
+        while time.monotonic() - idle_since < args.idle_exit:
+            status, d = client.call("POST", f"/queues/{args.queue}/dequeue", {"wait_seconds": 1})
+            if status == 204:
+                continue
+            if status != 200:
+                raise RuntimeError(f"dequeue failed: {status} {d}")
+            idle_since = time.monotonic()
+            time.sleep(args.work_ms / 1000)
+            if rng.random() < args.crash:
+                with lock:
+                    stats["crashed"] += 1
+                continue
+            status, resp = client.call("POST", f"/queues/{args.queue}/messages/{d['message_id']}/ack", {"receipt": d["receipt"]})
+            with lock:
+                if status == 200:
+                    stats["acked"] += 1
+                    stats[f"acked {d['priority']}"] += 1
+                else:  # e.g. 409 LeaseExpired: we were slower than the visibility timeout
+                    stats[f"ack refused ({resp and resp.get('error')})"] += 1
+
+    threads = [threading.Thread(target=work, args=(k,)) for k in range(args.workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    print(dict(stats))
+    status, m = client.call("GET", f"/queues/{args.queue}/metrics")
+    print({k: m[k] for k in ("ready", "in_flight", "acked_total", "redelivered_total", "dead_lettered_total")})
+
+
+if __name__ == "__main__":
+    main()

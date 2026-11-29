@@ -1,0 +1,242 @@
+"""A thin HTTP/JSON layer over QueueService, using only the standard library.
+
+    GET   /healthz
+    GET   /metrics                              Prometheus text format
+    GET   /queues                               {"queues": [names]}
+    POST  /queues                               {"name", settings...}        -> 201 settings
+    PATCH /queues/{q}                           {settings...}                -> 200 settings
+    GET   /queues/{q}/metrics                   JSON snapshot
+    GET   /queues/{q}/dead-letters?limit=N      {"dead_letters": [...]}
+    POST  /queues/{q}/messages                  {"payload", "priority", "ttl_seconds"} -> 201 {"message_id"}
+    POST  /queues/{q}/dequeue                   {"wait_seconds"}             -> 200 delivery, 204 if none
+    POST  /queues/{q}/messages/{id}/ack         {"receipt"}                  -> 200
+    POST  /queues/{q}/messages/{id}/nack        {"receipt"}                  -> 200 {"outcome"}
+
+Errors come back as {"error": <type>, "message": <text>} with 400, 404, 409 or 413.
+Each request runs on its own thread (ThreadingHTTPServer); all locking is in the queues.
+"""
+
+from __future__ import annotations
+
+import base64
+import dataclasses
+import json
+import re
+import traceback
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+from .models import (
+    DeadLetter,
+    Delivery,
+    InvalidArgument,
+    LeaseExpired,
+    MessageNotFound,
+    PayloadTooLarge,
+    QueueAlreadyExists,
+    QueueError,
+    QueueMetrics,
+    QueueNotFound,
+)
+from .service import QueueService
+
+MAX_BODY_BYTES = 2 * 1024 * 1024  # a JSON-escaped 256 KiB payload fits with room to spare
+
+_STATUS = [  # checked in order, so subclasses come before their parents
+    (PayloadTooLarge, HTTPStatus.REQUEST_ENTITY_TOO_LARGE),
+    (InvalidArgument, HTTPStatus.BAD_REQUEST),
+    (QueueNotFound, HTTPStatus.NOT_FOUND),
+    (MessageNotFound, HTTPStatus.NOT_FOUND),
+    (QueueAlreadyExists, HTTPStatus.CONFLICT),
+    (LeaseExpired, HTTPStatus.CONFLICT),
+]
+
+_Q = r"(?P<queue>[A-Za-z0-9_.-]{1,80})"
+_ROUTES = [
+    ("GET", re.compile(r"^/healthz$"), "health"),
+    ("GET", re.compile(r"^/metrics$"), "prometheus"),
+    ("GET", re.compile(r"^/queues$"), "list_queues"),
+    ("POST", re.compile(r"^/queues$"), "create_queue"),
+    ("PATCH", re.compile(rf"^/queues/{_Q}$"), "configure_queue"),
+    ("GET", re.compile(rf"^/queues/{_Q}/metrics$"), "queue_metrics"),
+    ("GET", re.compile(rf"^/queues/{_Q}/dead-letters$"), "dead_letters"),
+    ("POST", re.compile(rf"^/queues/{_Q}/messages$"), "enqueue"),
+    ("POST", re.compile(rf"^/queues/{_Q}/dequeue$"), "dequeue"),
+    ("POST", re.compile(rf"^/queues/{_Q}/messages/(?P<message_id>[A-Za-z0-9_-]{{1,64}})/(?P<action>ack|nack)$"), "settle"),
+]
+
+
+class _HttpError(Exception):
+    def __init__(self, status: HTTPStatus, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"  # keep connections open between requests
+    service: QueueService  # set by make_server
+    quiet = True
+
+    def do_GET(self) -> None:
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:
+        self._dispatch("POST")
+
+    def do_PATCH(self) -> None:
+        self._dispatch("PATCH")
+
+    # ----- routing -----
+
+    def _dispatch(self, method: str) -> None:
+        url = urlsplit(self.path)
+        try:
+            body = self._read_body()
+            path_matched = False
+            for route_method, pattern, name in _ROUTES:
+                match = pattern.match(url.path)
+                if not match:
+                    continue
+                path_matched = True
+                if route_method == method:
+                    getattr(self, "_h_" + name)(body=body, query=parse_qs(url.query), **match.groupdict())
+                    return
+            if path_matched:
+                raise _HttpError(HTTPStatus.METHOD_NOT_ALLOWED, f"{method} is not allowed on {url.path}")
+            raise _HttpError(HTTPStatus.NOT_FOUND, f"no route for {url.path}")
+        except _HttpError as exc:
+            self._send_json(exc.status, {"error": exc.status.phrase, "message": str(exc)})
+        except QueueError as exc:
+            status = next(s for cls, s in _STATUS if isinstance(exc, cls))
+            self._send_json(status, {"error": type(exc).__name__, "message": str(exc)})
+        except Exception:  # a bug: answer 500 and keep serving
+            self.log_error("unhandled error on %s %s\n%s", method, self.path, traceback.format_exc())
+            self.close_connection = True
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "InternalError", "message": "unexpected server error"})
+
+    def _read_body(self) -> dict:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self.close_connection = True
+            raise _HttpError(HTTPStatus.BAD_REQUEST, "Content-Length must be a number") from None
+        if length > MAX_BODY_BYTES:
+            self.close_connection = True  # the unread body would corrupt the next request
+            raise _HttpError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"request body over {MAX_BODY_BYTES} bytes")
+        if length == 0:
+            return {}
+        try:
+            body = json.loads(self.rfile.read(length))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise _HttpError(HTTPStatus.BAD_REQUEST, "request body must be JSON") from None
+        if not isinstance(body, dict):
+            raise _HttpError(HTTPStatus.BAD_REQUEST, "request body must be a JSON object")
+        return body
+
+    # ----- handlers -----
+
+    def _h_health(self, **_: object) -> None:
+        self._send_json(HTTPStatus.OK, {"status": "ok"})
+
+    def _h_prometheus(self, **_: object) -> None:
+        self._send(HTTPStatus.OK, self.service.prometheus().encode(), "text/plain; version=0.0.4; charset=utf-8")
+
+    def _h_list_queues(self, **_: object) -> None:
+        self._send_json(HTTPStatus.OK, {"queues": self.service.list_queues()})
+
+    def _h_create_queue(self, body: dict, **_: object) -> None:
+        settings = dict(body)
+        name = settings.pop("name", None)
+        config = self.service.create_queue(name, **settings)
+        self._send_json(HTTPStatus.CREATED, {"name": name, **dataclasses.asdict(config)})
+
+    def _h_configure_queue(self, body: dict, queue: str, **_: object) -> None:
+        config = self.service.configure_queue(queue, **body)
+        self._send_json(HTTPStatus.OK, {"name": queue, **dataclasses.asdict(config)})
+
+    def _h_queue_metrics(self, queue: str, **_: object) -> None:
+        self._send_json(HTTPStatus.OK, _metrics_json(self.service.metrics(queue)))
+
+    def _h_dead_letters(self, queue: str, query: dict, **_: object) -> None:
+        raw = query.get("limit", ["100"])[0]
+        if not raw.isdigit():
+            raise InvalidArgument("limit must be a positive integer")
+        letters = self.service.dead_letters(queue, int(raw))
+        self._send_json(HTTPStatus.OK, {"dead_letters": [_dead_letter_json(d) for d in letters]})
+
+    def _h_enqueue(self, body: dict, queue: str, **_: object) -> None:
+        _only(body, {"payload", "priority", "ttl_seconds"})
+        if "payload" not in body:
+            raise InvalidArgument("payload is required")
+        message_id = self.service.enqueue(queue, body["payload"], body.get("priority", "MEDIUM"), body.get("ttl_seconds"))
+        self._send_json(HTTPStatus.CREATED, {"message_id": message_id})
+
+    def _h_dequeue(self, body: dict, queue: str, **_: object) -> None:
+        _only(body, {"wait_seconds"})
+        delivery = self.service.dequeue(queue, body.get("wait_seconds", 0.0))
+        if delivery is None:
+            self._send(HTTPStatus.NO_CONTENT, b"", None)
+        else:
+            self._send_json(HTTPStatus.OK, _delivery_json(delivery))
+
+    def _h_settle(self, body: dict, queue: str, message_id: str, action: str, **_: object) -> None:
+        _only(body, {"receipt"})
+        receipt = body.get("receipt")
+        if receipt is not None and not isinstance(receipt, str):
+            raise InvalidArgument("receipt must be a string")
+        if action == "ack":
+            self.service.ack(queue, message_id, receipt)
+            self._send_json(HTTPStatus.OK, {"acked": message_id})
+        else:
+            self._send_json(HTTPStatus.OK, {"outcome": self.service.nack(queue, message_id, receipt)})
+
+    # ----- responses -----
+
+    def _send_json(self, status: HTTPStatus, obj: object) -> None:
+        self._send(status, json.dumps(obj).encode(), "application/json")
+
+    def _send(self, status: HTTPStatus, data: bytes, content_type: str | None) -> None:
+        self.send_response(status)
+        if content_type:
+            self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002 (stdlib signature)
+        if not self.quiet:
+            super().log_message(format, *args)
+
+
+def make_server(service: QueueService, host: str = "127.0.0.1", port: int = 8080, quiet: bool = True) -> ThreadingHTTPServer:
+    handler = type("BoundHandler", (Handler,), {"service": service, "quiet": quiet})
+    server = ThreadingHTTPServer((host, port), handler)
+    server.daemon_threads = True
+    return server
+
+
+def _only(body: dict, allowed: set[str]) -> None:
+    unknown = set(body) - allowed
+    if unknown:
+        raise InvalidArgument(f"unknown fields: {sorted(unknown)}")
+
+
+def _payload_json(payload: bytes | str) -> dict:
+    if isinstance(payload, bytes):
+        return {"payload": base64.b64encode(payload).decode(), "payload_encoding": "base64"}
+    return {"payload": payload}
+
+
+def _delivery_json(d: Delivery) -> dict:
+    return {"message_id": d.message_id, **_payload_json(d.payload), "priority": d.priority.name, "receipt": d.receipt, "attempt": d.attempt}
+
+
+def _dead_letter_json(d: DeadLetter) -> dict:
+    return {"message_id": d.message_id, **_payload_json(d.payload), "priority": d.priority.name, "attempts": d.attempts, "reason": d.reason}
+
+
+def _metrics_json(m: QueueMetrics) -> dict:
+    out = {f.name: getattr(m, f.name) for f in dataclasses.fields(m) if f.name != "config"}
+    out["config"] = dataclasses.asdict(m.config)
+    return out

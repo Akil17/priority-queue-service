@@ -1,0 +1,140 @@
+"""The HTTP layer: routes, status codes and JSON shapes, against a real server on a free port."""
+
+import http.client
+import json
+import threading
+import urllib.error
+import urllib.request
+
+import pytest
+
+from pqs import QueueService
+from pqs.http_api import MAX_BODY_BYTES, make_server
+from tests.conftest import FakeClock
+
+
+@pytest.fixture
+def api():
+    clock = FakeClock()
+    service = QueueService(clock)
+    server = make_server(service, port=0)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def call(method, path, body=None, raw=None):
+        data = raw if raw is not None else (None if body is None else json.dumps(body).encode())
+        req = urllib.request.Request(base + path, data=data, method=method, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                text = resp.read().decode()
+                ctype = resp.headers.get("Content-Type", "")
+                return resp.status, (json.loads(text) if "json" in ctype and text else text)
+        except urllib.error.HTTPError as err:
+            return err.code, json.loads(err.read().decode())
+
+    call.clock = clock
+    call.port = server.server_address[1]
+    yield call
+    server.shutdown()
+    server.server_close()
+    thread.join(10)
+
+
+def test_full_flow_enqueue_dequeue_ack(api):
+    assert api("POST", "/queues", {"name": "jobs", "visibility_timeout": 10, "max_redeliveries": 1})[0] == 201
+    status, body = api("POST", "/queues/jobs/messages", {"payload": "hello", "priority": "HIGH"})
+    assert status == 201
+    mid = body["message_id"]
+    status, d = api("POST", "/queues/jobs/dequeue", {})
+    assert status == 200
+    assert (d["message_id"], d["payload"], d["priority"], d["attempt"]) == (mid, "hello", "HIGH", 1)
+    assert api("POST", f"/queues/jobs/messages/{mid}/ack", {"receipt": d["receipt"]}) == (200, {"acked": mid})
+    assert api("POST", "/queues/jobs/dequeue", {}) == (204, "")
+    status, m = api("GET", "/queues/jobs/metrics")
+    assert status == 200 and m["acked_total"]["HIGH"] == 1 and m["config"]["visibility_timeout"] == 10
+
+
+def test_timeout_redelivery_dead_letter_and_conflicts(api):
+    api("POST", "/queues", {"name": "jobs", "visibility_timeout": 10, "max_redeliveries": 0})
+    mid = api("POST", "/queues/jobs/messages", {"payload": "poison"})[1]["message_id"]
+    d = api("POST", "/queues/jobs/dequeue", {})[1]
+    api.clock.advance(10)
+    status, err = api("POST", f"/queues/jobs/messages/{mid}/ack", {"receipt": d["receipt"]})
+    assert (status, err["error"]) == (409, "LeaseExpired")
+    status, body = api("GET", "/queues/jobs/dead-letters?limit=5")
+    assert status == 200 and [x["message_id"] for x in body["dead_letters"]] == [mid]
+
+
+def test_nack_returns_the_outcome(api):
+    api("POST", "/queues", {"name": "jobs"})
+    mid = api("POST", "/queues/jobs/messages", {"payload": "x"})[1]["message_id"]
+    api("POST", "/queues/jobs/dequeue", {})
+    assert api("POST", f"/queues/jobs/messages/{mid}/nack", {}) == (200, {"outcome": "requeued"})
+
+
+def test_prometheus_endpoint(api):
+    api("POST", "/queues", {"name": "jobs"})
+    api("POST", "/queues/jobs/messages", {"payload": "x", "priority": "LOW"})
+    status, text = api("GET", "/metrics")
+    assert status == 200
+    assert 'pq_messages_ready{queue="jobs",priority="LOW"} 1' in text
+
+
+def test_admin_routes(api):
+    api("POST", "/queues", {"name": "b"})
+    api("POST", "/queues", {"name": "a"})
+    assert api("GET", "/queues") == (200, {"queues": ["a", "b"]})
+    status, body = api("PATCH", "/queues/a", {"visibility_timeout": 99})
+    assert status == 200 and body["visibility_timeout"] == 99
+    assert api("GET", "/healthz") == (200, {"status": "ok"})
+
+
+@pytest.mark.parametrize(
+    "method, path, body, status, error",
+    [
+        ("POST", "/queues", {"name": "jobs"}, 409, "QueueAlreadyExists"),
+        ("POST", "/queues", {"name": "x", "colour": "red"}, 400, "InvalidArgument"),
+        ("POST", "/queues/nope/messages", {"payload": "x"}, 404, "QueueNotFound"),
+        ("POST", "/queues/jobs/messages", {"priority": "HIGH"}, 400, "InvalidArgument"),
+        ("POST", "/queues/jobs/messages", {"payload": "x", "priority": "URGENT"}, 400, "InvalidArgument"),
+        ("POST", "/queues/jobs/messages", {"payload": "x", "extra": 1}, 400, "InvalidArgument"),
+        ("POST", "/queues/jobs/messages", {"payload": 5}, 400, "InvalidArgument"),
+        ("POST", "/queues/jobs/messages", {"payload": "x" * 300_000}, 413, "PayloadTooLarge"),
+        ("POST", "/queues/jobs/dequeue", {"wait_seconds": 999}, 400, "InvalidArgument"),
+        ("POST", "/queues/jobs/messages/abc/ack", {}, 404, "MessageNotFound"),
+        ("POST", "/queues/jobs/messages/abc/ack", {"receipt": 7}, 400, "InvalidArgument"),
+        ("GET", "/queues/jobs/dead-letters?limit=x", None, 400, "InvalidArgument"),
+        ("GET", "/nowhere", None, 404, "Not Found"),
+        ("DELETE", "/queues", None, 501, None),
+        ("GET", "/queues/jobs/messages", None, 405, "Method Not Allowed"),
+    ],
+)
+def test_errors(api, method, path, body, status, error):
+    api("POST", "/queues", {"name": "jobs"})
+    got_status, got = api(method, path, body) if method != "DELETE" else _delete(api, path)
+    assert got_status == status
+    if error:
+        assert got["error"] == error
+
+
+def _delete(api, path):
+    try:
+        return api("DELETE", path)
+    except json.JSONDecodeError:  # the stdlib's own 501 page is HTML
+        return 501, None
+
+
+def test_bad_json_and_huge_bodies_are_rejected(api):
+    api("POST", "/queues", {"name": "jobs"})
+    status, err = api("POST", "/queues/jobs/messages", raw=b"{not json")
+    assert (status, err["message"]) == (400, "request body must be JSON")
+    status, err = api("POST", "/queues/jobs/messages", raw=b"[1, 2]")
+    assert status == 400
+    # Announce a body over the limit and send none: the server must answer 413 without reading it.
+    conn = http.client.HTTPConnection("127.0.0.1", api.port, timeout=10)
+    conn.putrequest("POST", "/queues/jobs/messages")
+    conn.putheader("Content-Length", str(MAX_BODY_BYTES + 1))
+    conn.endheaders()
+    assert conn.getresponse().status == 413
+    conn.close()
