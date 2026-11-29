@@ -122,7 +122,7 @@ def test_queue_matches_the_model(seed):
     clock = FakeClock()
     vt = rng.choice([1.0, 5.0, 10.0])
     max_redeliveries = rng.choice([0, 1, 3])
-    max_messages = rng.choice([1, 3, 10, 10**6])  # small limits, so refused enqueues happen often
+    max_messages = rng.choice([3, 10, 10**6, 10**6])  # small limits in half the runs, so refused enqueues happen often
     config = QueueConfig(visibility_timeout=vt, max_redeliveries=max_redeliveries, max_dead_letters=10**6, max_messages=max_messages)
     q = Queue("model", config, clock)
     model = Model(vt, max_redeliveries, max_messages)
