@@ -12,6 +12,7 @@
     POST  /queues/{q}/dequeue                   {"wait_seconds"}             -> 200 delivery, 204 if none
     POST  /queues/{q}/messages/{id}/ack         {"receipt"}                  -> 200
     POST  /queues/{q}/messages/{id}/nack        {"receipt"}                  -> 200 {"outcome"}
+                                                receipt is required: the one from the delivery; a missing or non-string one gives 400
 
 Errors come back as {"error": <type>, "message": <text>} with 400, 404, 409, 413 or 429 (queue full, or too many queues).
 Each request runs on its own thread (ThreadingHTTPServer); all locking is in the queues.
@@ -210,9 +211,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _h_settle(self, body: dict, queue: str, message_id: str, action: str, **_: object) -> None:
         _only(body, {"receipt"})
-        receipt = body.get("receipt")
-        if receipt is not None and not isinstance(receipt, str):
-            raise InvalidArgument("receipt must be a string")
+        receipt = body.get("receipt")  # the queue refuses a missing or non-string receipt
         if action == "ack":
             self.service.ack(queue, message_id, receipt)
             self._send_json(HTTPStatus.OK, {"acked": message_id})

@@ -41,8 +41,8 @@ def test_bad_settings_are_rejected(settings):
     [
         lambda s: s.enqueue("missing", "x"),
         lambda s: s.dequeue("missing"),
-        lambda s: s.ack("missing", "id"),
-        lambda s: s.nack("missing", "id"),
+        lambda s: s.ack("missing", "id", "receipt"),
+        lambda s: s.nack("missing", "id", "receipt"),
         lambda s: s.metrics("missing"),
         lambda s: s.dead_letters("missing"),
         lambda s: s.configure_queue("missing", visibility_timeout=1),

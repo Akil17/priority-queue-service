@@ -72,8 +72,24 @@ def test_timeout_redelivery_dead_letter_and_conflicts(api):
 def test_nack_returns_the_outcome(api):
     api("POST", "/queues", {"name": "jobs"})
     mid = api("POST", "/queues/jobs/messages", {"payload": "x"})[1]["message_id"]
-    api("POST", "/queues/jobs/dequeue", {})
-    assert api("POST", f"/queues/jobs/messages/{mid}/nack", {}) == (200, {"outcome": "requeued"})
+    receipt = api("POST", "/queues/jobs/dequeue", {})[1]["receipt"]
+    assert api("POST", f"/queues/jobs/messages/{mid}/nack", {"receipt": receipt}) == (200, {"outcome": "requeued"})
+
+
+@pytest.mark.parametrize("action", ["ack", "nack"])
+@pytest.mark.parametrize("body", [{}, {"receipt": None}, {"receipt": ""}, {"receipt": 7}, {"receipt": ["r"]}], ids=["missing", "null", "empty", "int", "list"])
+def test_ack_and_nack_without_a_receipt_are_refused_and_change_nothing(api, action, body):
+    api("POST", "/queues", {"name": "jobs", "visibility_timeout": 10})
+    mid = api("POST", "/queues/jobs/messages", {"payload": "x"})[1]["message_id"]
+    first = api("POST", "/queues/jobs/dequeue", {})[1]
+    api.clock.advance(10)
+    second = api("POST", "/queues/jobs/dequeue", {})[1]  # redelivered: the first holder is now late
+    status, err = api("POST", f"/queues/jobs/messages/{mid}/{action}", body)
+    assert (status, err["error"]) == (400, "InvalidArgument") and set(err) == {"error", "message"}
+    assert api("GET", "/queues/jobs/metrics")[1]["in_flight"] == 1  # nothing changed
+    status, err = api("POST", f"/queues/jobs/messages/{mid}/{action}", {"receipt": first["receipt"]})
+    assert (status, err["error"]) == (409, "StaleReceipt")
+    assert api("POST", f"/queues/jobs/messages/{mid}/ack", {"receipt": second["receipt"]}) == (200, {"acked": mid})
 
 
 def test_prometheus_endpoint(api):
@@ -124,7 +140,8 @@ def test_admin_routes(api):
         ("POST", "/queues/jobs/messages", {"payload": 5}, 400, "InvalidArgument"),
         ("POST", "/queues/jobs/messages", {"payload": "x" * 300_000}, 413, "PayloadTooLarge"),
         ("POST", "/queues/jobs/dequeue", {"wait_seconds": 999}, 400, "InvalidArgument"),
-        ("POST", "/queues/jobs/messages/abc/ack", {}, 404, "MessageNotFound"),
+        ("POST", "/queues/jobs/messages/abc/ack", {"receipt": "r"}, 404, "MessageNotFound"),
+        ("POST", "/queues/jobs/messages/abc/ack", {}, 400, "InvalidArgument"),
         ("POST", "/queues/jobs/messages/abc/ack", {"receipt": 7}, 400, "InvalidArgument"),
         ("GET", "/queues/jobs/dead-letters?limit=x", None, 400, "InvalidArgument"),
         ("GET", "/nowhere", None, 404, "Not Found"),

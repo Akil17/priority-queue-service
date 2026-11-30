@@ -51,7 +51,8 @@ def test_throughput_over_the_last_minute(make_queue, clock):
         clock.advance(1)
         q.enqueue("a")
         q.enqueue("b")
-        q.ack(q.dequeue().message_id)
+        d = q.dequeue()
+        q.ack(d.message_id, d.receipt)
     m = q.metrics()
     assert (m.enqueue_rate_per_second, m.ack_rate_per_second) == (2.0, 1.0)
     clock.advance(60)
@@ -109,7 +110,8 @@ def test_every_line_of_the_prometheus_output_is_well_formed(clock):
         q.enqueue("a", "HIGH")
         q.enqueue("b", "LOW")
         clock.advance(0.3)
-        q.ack(q.dequeue().message_id)
+        d = q.dequeue()
+        q.ack(d.message_id, d.receipt)
         q.dequeue()  # never acked: dead-lettered when its lease runs out
         q.enqueue("c")
         clock.advance(5)
@@ -259,7 +261,8 @@ def test_prometheus_throughput_gauges(make_queue, clock):
     for _ in range(120):  # all in one second: 120 events over a 60 s window is exactly 2.0 per second
         q.enqueue("x")
     for _ in range(60):
-        q.ack(q.dequeue().message_id)
+        d = q.dequeue()
+        q.ack(d.message_id, d.receipt)
     text = render_prometheus([q.metrics()])
     assert "# TYPE pq_enqueue_rate_per_second gauge" in text
     assert "# TYPE pq_ack_rate_per_second gauge" in text

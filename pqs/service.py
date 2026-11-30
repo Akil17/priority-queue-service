@@ -80,10 +80,10 @@ class QueueService:
     def dequeue(self, name: str, wait_seconds: float = 0.0) -> Delivery | None:
         return self.queue(name).dequeue(wait_seconds)
 
-    def ack(self, name: str, message_id: str, receipt: str | None = None) -> None:
+    def ack(self, name: str, message_id: str, receipt: str) -> None:
         self.queue(name).ack(message_id, receipt)
 
-    def nack(self, name: str, message_id: str, receipt: str | None = None) -> str:
+    def nack(self, name: str, message_id: str, receipt: str) -> str:
         return self.queue(name).nack(message_id, receipt)
 
     def dead_letters(self, name: str, limit: int = 100) -> list[DeadLetter]:

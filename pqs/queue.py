@@ -189,13 +189,15 @@ class Queue:
                     remaining = min(remaining, max(next_deadline - now, 0.001))
                 self._wakeup.wait(remaining)
 
-    def ack(self, message_id: str, receipt: str | None = None) -> None:
-        """Delete an in-flight message for good.
+    def ack(self, message_id: str, receipt: str) -> None:
+        """Delete an in-flight message for good. The receipt is the one the delivery came with.
 
-        Raises LeaseExpired if its lease already ran out (it is back in line or dead-lettered),
-        StaleReceipt if a receipt is given and it is from an earlier delivery,
-        MessageNotFound if the id is unknown, already acked, or expired.
+        Raises InvalidArgument if the receipt is missing or not a string,
+        MessageNotFound if the id is unknown, already acked, or expired,
+        LeaseExpired if its lease already ran out (it is back in line or dead-lettered),
+        StaleReceipt if the receipt is from an earlier delivery.
         """
+        _require_receipt(receipt)
         with self._lock:
             now = self._clock()
             self._housekeep(now)
@@ -205,11 +207,12 @@ class Queue:
             self._acked_total[msg.priority] += 1
             self._ack_rate.add(now)
 
-    def nack(self, message_id: str, receipt: str | None = None) -> str:
+    def nack(self, message_id: str, receipt: str) -> str:
         """Report a failed delivery now instead of waiting for the lease to run out.
 
         Counts as a redelivery. Returns "requeued", "dead_lettered" or "expired". Raises like ack.
         """
+        _require_receipt(receipt)
         with self._lock:
             now = self._clock()
             self._housekeep(now)
@@ -429,6 +432,12 @@ def _check_payload(payload: object) -> tuple[bytes | str, int]:
         data = bytes(payload)  # copy, so the caller can't change it after enqueue
         return data, len(data)
     raise InvalidArgument(f"payload must be str or bytes, got {type(payload).__name__}")
+
+
+def _require_receipt(receipt: object) -> None:
+    """Refuse an ack or nack with no receipt: the id alone can't tell one delivery from another."""
+    if not isinstance(receipt, str) or not receipt:
+        raise InvalidArgument("receipt is required: pass the receipt from the delivery")
 
 
 def _is_number(value: object) -> bool:

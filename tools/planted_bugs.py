@@ -162,6 +162,13 @@ BUGS = [
         "del self._messages[message_id]\n            self._in_flight -= 1\n            self._acked_total",
         "tests/test_delivery.py::test_bytes_are_given_back_when_a_message_leaves[ack-outcome0]",
     ),
+    (
+        "an ack with no receipt is accepted",
+        "pqs/queue.py",
+        "if not isinstance(receipt, str) or not receipt:",
+        "if False:",
+        "tests/test_delivery.py::test_ack_without_a_receipt_is_refused_and_changes_nothing",
+    ),
 ]
 
 

@@ -41,12 +41,12 @@ def test_acked_message_never_comes_back(make_queue, clock):
 def test_ack_of_unknown_or_already_acked_id_is_not_found(make_queue):
     q = make_queue()
     with pytest.raises(MessageNotFound):
-        q.ack("nope")
+        q.ack("nope", "any-receipt")
     q.enqueue("job")
     d = q.dequeue()
-    q.ack(d.message_id)
+    q.ack(d.message_id, d.receipt)
     with pytest.raises(MessageNotFound):
-        q.ack(d.message_id)
+        q.ack(d.message_id, d.receipt)
 
 
 def test_ack_after_the_lease_ran_out_is_rejected_and_the_message_is_redelivered(make_queue, clock):
@@ -54,8 +54,6 @@ def test_ack_after_the_lease_ran_out_is_rejected_and_the_message_is_redelivered(
     q.enqueue("job")
     d = q.dequeue()
     clock.advance(5)
-    with pytest.raises(LeaseExpired):
-        q.ack(d.message_id)
     with pytest.raises(LeaseExpired):
         q.ack(d.message_id, d.receipt)
     assert q.dequeue().attempt == 2
@@ -73,17 +71,37 @@ def test_late_ack_with_an_old_receipt_does_not_remove_the_new_delivery(make_queu
     assert q.metrics().acked_total["MEDIUM"] == 1
 
 
-def test_ack_by_id_alone_is_accepted_while_anyone_holds_the_message(make_queue, clock):
-    # The brief acks "by ID". Without a receipt the service can't tell consumer A from B,
-    # so an id-only ack succeeds whenever the message is in flight. Pass the receipt to prevent this.
+@pytest.mark.parametrize("receipt", [None, "", 7, b"abc"], ids=["None", "empty", "int", "bytes"])
+def test_ack_without_a_receipt_is_refused_and_changes_nothing(make_queue, clock, receipt):
+    # The id alone can't tell consumer A's delivery from B's, so an ack must carry the receipt.
     q = make_queue(visibility_timeout=5)
     q.enqueue("job")
     a = q.dequeue()
     clock.advance(5)
     b = q.dequeue()
-    q.ack(a.message_id)  # A's late, id-only ack removes B's delivery
-    with pytest.raises(MessageNotFound):
-        q.ack(b.message_id, b.receipt)
+    with pytest.raises(InvalidArgument, match="receipt is required"):
+        q.ack(b.message_id, receipt)
+    m = q.metrics()
+    assert (m.in_flight, m.acked_total["MEDIUM"]) == (1, 0)  # still in flight, still B's
+    with pytest.raises(StaleReceipt):
+        q.ack(a.message_id, a.receipt)
+    q.ack(b.message_id, b.receipt)  # the current holder's ack still works
+    assert q.metrics().acked_total["MEDIUM"] == 1
+
+
+def test_a_missing_receipt_is_refused_before_anything_else_is_looked_at(make_queue, clock):
+    q = make_queue(visibility_timeout=5, max_redeliveries=0)
+    with pytest.raises(InvalidArgument):
+        q.ack("nope", None)  # unknown id: the receipt is still checked first
+    q.enqueue("job")
+    d = q.dequeue()
+    clock.advance(5)  # dead-lettered: a receipt would give LeaseExpired
+    with pytest.raises(InvalidArgument):
+        q.ack(d.message_id, None)
+    with pytest.raises(InvalidArgument):
+        q.nack(d.message_id, None)
+    with pytest.raises(LeaseExpired):
+        q.ack(d.message_id, d.receipt)
 
 
 def test_nack_puts_the_message_back_now_and_counts_a_redelivery(make_queue):
@@ -104,9 +122,25 @@ def test_nack_of_a_message_not_in_flight_is_rejected(make_queue, clock):
     d = q.dequeue()
     clock.advance(5)
     with pytest.raises(LeaseExpired):
-        q.nack(d.message_id)
+        q.nack(d.message_id, d.receipt)
     with pytest.raises(MessageNotFound):
-        q.nack("nope")
+        q.nack("nope", "any-receipt")
+
+
+@pytest.mark.parametrize("receipt", [None, "", 7, b"abc"], ids=["None", "empty", "int", "bytes"])
+def test_nack_without_a_receipt_is_refused_and_changes_nothing(make_queue, clock, receipt):
+    q = make_queue(visibility_timeout=5)
+    q.enqueue("job")
+    a = q.dequeue()
+    clock.advance(5)
+    b = q.dequeue()
+    with pytest.raises(InvalidArgument, match="receipt is required"):
+        q.nack(b.message_id, receipt)
+    m = q.metrics()
+    assert (m.in_flight, m.redelivered_total["nack"]) == (1, 0)  # still in flight, still B's
+    with pytest.raises(StaleReceipt):
+        q.nack(a.message_id, a.receipt)
+    assert q.nack(b.message_id, b.receipt) == "requeued"  # the current holder's nack still works
 
 
 # ----- retry limit and dead-letter store -----
@@ -140,7 +174,7 @@ def test_retry_limit_boundary(make_queue, clock, how):
     [dead] = q.dead_letters()
     assert (dead.message_id, dead.attempts, dead.reason, dead.payload) == (mid, 3, how, "poison")
     with pytest.raises(LeaseExpired):
-        q.ack(mid)
+        q.ack(mid, d.receipt)
 
 
 def test_zero_redeliveries_dead_letters_on_the_first_failure(make_queue, clock):
@@ -156,7 +190,7 @@ def test_full_dead_letter_store_drops_the_oldest_and_counts_it(make_queue):
     ids = [q.enqueue(str(i)) for i in range(3)]
     for _ in ids:
         d = q.dequeue()
-        q.nack(d.message_id)
+        q.nack(d.message_id, d.receipt)
     assert [d.message_id for d in q.dead_letters()] == ids[1:]
     m = q.metrics()
     assert (m.dead_letters, m.dead_lettered_total, m.dead_letters_dropped_total) == (2, 3, 1)
@@ -169,7 +203,8 @@ def test_dead_letters_limit(make_queue):
     q = make_queue(max_redeliveries=0)
     for i in range(5):
         q.enqueue(str(i))
-        q.nack(q.dequeue().message_id)
+        d = q.dequeue()
+        q.nack(d.message_id, d.receipt)
     assert len(q.dead_letters(limit=3)) == 3
     assert len(q.dead_letters(limit=10**30)) == 5  # more than itertools.islice accepts
     with pytest.raises(InvalidArgument):
@@ -205,7 +240,7 @@ def test_failed_message_past_its_ttl_expires_instead_of_retrying(make_queue, clo
     d = q.dequeue()
     if how == "nack":
         clock.advance(10)
-        assert q.nack(d.message_id) == "expired"
+        assert q.nack(d.message_id, d.receipt) == "expired"
     else:
         clock.advance(30)
     assert q.dequeue() is None
@@ -244,9 +279,9 @@ def test_settling_a_message_frees_one_slot(make_queue, how):
     q.enqueue("b")
     d = q.dequeue()
     if how == "ack":
-        q.ack(d.message_id)
+        q.ack(d.message_id, d.receipt)
     else:
-        assert q.nack(d.message_id) == "dead_lettered"
+        assert q.nack(d.message_id, d.receipt) == "dead_lettered"
     q.enqueue("c")
     with pytest.raises(QueueFull):
         q.enqueue("d")
@@ -278,10 +313,11 @@ def test_lowering_the_limit_keeps_stored_messages_and_refuses_new_ones(make_queu
     assert (m.ready["MEDIUM"], m.in_flight) == (2, 1)  # nothing was dropped
     with pytest.raises(QueueFull):
         q.enqueue("x")
-    q.ack(a.message_id)  # 2 left: still at the new limit
+    q.ack(a.message_id, a.receipt)  # 2 left: still at the new limit
     with pytest.raises(QueueFull):
         q.enqueue("x")
-    q.ack(q.dequeue().message_id)  # b
+    b = q.dequeue()
+    q.ack(b.message_id, b.receipt)
     q.enqueue("d")
     assert [q.dequeue().payload, q.dequeue().payload] == ["c", "d"]
 
@@ -329,7 +365,7 @@ def test_bytes_are_given_back_when_a_message_leaves(make_queue, clock, how, outc
     if how != "ttl":
         d = q.dequeue()
     if how == "ack":
-        q.ack(d.message_id)
+        q.ack(d.message_id, d.receipt)
     else:
         clock.advance(5)  # TTL passes while ready, or the lease runs out (past the TTL: expired; else dead-lettered)
     m = q.metrics()
@@ -348,8 +384,9 @@ def test_lowering_the_byte_limit_keeps_stored_messages_and_refuses_new_ones(make
     assert (m.stored_bytes, m.ready["MEDIUM"], m.in_flight) == (12, 2, 1)  # nothing was dropped
     with pytest.raises(QueueFull):
         q.enqueue("x")
-    q.ack(a.message_id)
-    q.ack(q.dequeue().message_id)  # 4 bytes left
+    q.ack(a.message_id, a.receipt)
+    b = q.dequeue()
+    q.ack(b.message_id, b.receipt)  # 4 bytes left
     q.enqueue("x")  # 5: exactly the new limit
     with pytest.raises(QueueFull):
         q.enqueue("y")
