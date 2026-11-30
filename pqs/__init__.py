@@ -16,6 +16,7 @@ from .models import (
     QueueMetrics,
     QueueNotFound,
     StaleReceipt,
+    TooManyQueues,
 )
 from .queue import Queue
 from .service import QueueService
@@ -38,4 +39,5 @@ __all__ = [
     "QueueNotFound",
     "QueueService",
     "StaleReceipt",
+    "TooManyQueues",
 ]

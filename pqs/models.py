@@ -123,6 +123,10 @@ class QueueFull(QueueError):
     """The queue holds max_messages (ready + in flight); a slot frees when one is acked, expires or is dead-lettered."""
 
 
+class TooManyQueues(QueueError):
+    """The service already holds its maximum number of queues."""
+
+
 class QueueNotFound(QueueError, LookupError):
     pass
 

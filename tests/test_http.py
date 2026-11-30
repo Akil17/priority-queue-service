@@ -10,7 +10,7 @@ import urllib.request
 
 import pytest
 
-from pqs import QueueService, http_api
+from pqs import QueueService, http_api, service as service_module
 from pqs.http_api import MAX_BODY_BYTES, make_server
 from tests.conftest import FakeClock
 
@@ -504,3 +504,12 @@ def test_the_server_listens_with_a_backlog_of_128():
         assert server.request_queue_size == 128  # socketserver's default of 5 made new connections wait on busy runs
     finally:
         server.server_close()
+
+
+def test_too_many_queues_answers_429(api, monkeypatch):
+    monkeypatch.setattr(service_module, "MAX_QUEUES", 1)
+    assert api("POST", "/queues", {"name": "a"})[0] == 201
+    status, err = api("POST", "/queues", {"name": "b"})
+    assert (status, err["error"]) == (429, "TooManyQueues")
+    assert api("POST", "/queues", {"name": "a"})[0] == 409  # a duplicate is still a conflict
+    assert api("GET", "/queues") == (200, {"queues": ["a"]})

@@ -13,7 +13,7 @@
     POST  /queues/{q}/messages/{id}/ack         {"receipt"}                  -> 200
     POST  /queues/{q}/messages/{id}/nack        {"receipt"}                  -> 200 {"outcome"}
 
-Errors come back as {"error": <type>, "message": <text>} with 400, 404, 409, 413 or 429 (queue full).
+Errors come back as {"error": <type>, "message": <text>} with 400, 404, 409, 413 or 429 (queue full, or too many queues).
 Each request runs on its own thread (ThreadingHTTPServer); all locking is in the queues.
 """
 
@@ -46,6 +46,7 @@ from .models import (
     QueueFull,
     QueueMetrics,
     QueueNotFound,
+    TooManyQueues,
 )
 from .queue import _is_number
 from .service import QueueService
@@ -64,6 +65,7 @@ _STATUS = [  # checked in order, so subclasses come before their parents
     (QueueAlreadyExists, HTTPStatus.CONFLICT),
     (LeaseExpired, HTTPStatus.CONFLICT),
     (QueueFull, HTTPStatus.TOO_MANY_REQUESTS),
+    (TooManyQueues, HTTPStatus.TOO_MANY_REQUESTS),
 ]
 
 _Q = r"(?P<queue>[A-Za-z0-9_.-]{1,80})"
