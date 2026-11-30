@@ -16,8 +16,11 @@ from .models import (
     QueueConfig,
     QueueMetrics,
     QueueNotFound,
+    TooManyQueues,
 )
 from .queue import Clock, Queue
+
+MAX_QUEUES = 1000  # each queue costs memory and a set of metric series, and anyone who can reach the API can create them
 
 
 class QueueService:
@@ -31,7 +34,10 @@ class QueueService:
     # ----- admin -----
 
     def create_queue(self, name: str, /, **settings: object) -> QueueConfig:
-        """Create a queue. settings: visibility_timeout, max_redeliveries, max_payload_bytes, max_dead_letters, max_messages."""
+        """Create a queue. settings: visibility_timeout, max_redeliveries, max_payload_bytes, max_dead_letters, max_messages.
+
+        Raises TooManyQueues at MAX_QUEUES queues (a name that already exists still gives QueueAlreadyExists).
+        """
         if not isinstance(name, str) or not QUEUE_NAME_RE.match(name):
             raise InvalidArgument("queue name must be 1-80 characters: letters, digits, '_', '-', '.'")
         try:
@@ -41,6 +47,8 @@ class QueueService:
         with self._lock:
             if name in self._queues:
                 raise QueueAlreadyExists(f"queue {name!r} already exists")
+            if len(self._queues) >= MAX_QUEUES:
+                raise TooManyQueues(f"the service already has {MAX_QUEUES} queues")
             self._queues[name] = Queue(name, config, self._clock)
         return config
 

@@ -2,7 +2,7 @@
 
 import pytest
 
-from pqs import InvalidArgument, QueueAlreadyExists, QueueNotFound, QueueService
+from pqs import InvalidArgument, QueueAlreadyExists, QueueNotFound, QueueService, TooManyQueues, service
 
 
 def test_create_configure_and_list():
@@ -72,3 +72,33 @@ def test_setting_names_that_clash_with_parameters_are_rejected_cleanly(settings)
     svc.create_queue("jobs")
     with pytest.raises(InvalidArgument):
         svc.configure_queue("jobs", **settings)
+
+
+def test_the_cap_on_queues_is_1000():
+    assert service.MAX_QUEUES == 1000
+
+
+def test_creating_a_queue_past_the_cap_is_refused(monkeypatch):
+    monkeypatch.setattr(service, "MAX_QUEUES", 2)  # a small cap, so the test does not create 1000 queues
+    svc = QueueService()
+    svc.create_queue("a")
+    svc.create_queue("b")
+    with pytest.raises(TooManyQueues):
+        svc.create_queue("c")
+    assert svc.list_queues() == ["a", "b"]
+
+
+def test_a_name_that_already_exists_is_still_reported_as_a_duplicate_at_the_cap(monkeypatch):
+    monkeypatch.setattr(service, "MAX_QUEUES", 1)
+    svc = QueueService()
+    svc.create_queue("a")
+    with pytest.raises(QueueAlreadyExists):  # clients that create their queue on start-up rely on this
+        svc.create_queue("a")
+
+
+def test_bad_settings_at_the_cap_are_still_reported_as_invalid(monkeypatch):
+    monkeypatch.setattr(service, "MAX_QUEUES", 1)
+    svc = QueueService()
+    svc.create_queue("a")
+    with pytest.raises(InvalidArgument):
+        svc.create_queue("b", visibility_timeout=-1)

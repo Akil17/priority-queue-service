@@ -13,7 +13,7 @@
     POST  /queues/{q}/messages/{id}/ack         {"receipt"}                  -> 200
     POST  /queues/{q}/messages/{id}/nack        {"receipt"}                  -> 200 {"outcome"}
 
-Errors come back as {"error": <type>, "message": <text>} with 400, 404, 409, 413 or 429 (queue full).
+Errors come back as {"error": <type>, "message": <text>} with 400, 404, 409, 413 or 429 (queue full, or too many queues).
 Each request runs on its own thread (ThreadingHTTPServer); all locking is in the queues.
 """
 
@@ -22,7 +22,6 @@ from __future__ import annotations
 import base64
 import dataclasses
 import json
-import math
 import re
 import select
 import socket
@@ -31,6 +30,7 @@ import time
 import traceback
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import NoReturn
 from urllib.parse import parse_qs, urlsplit
 
 from .models import (
@@ -46,11 +46,15 @@ from .models import (
     QueueFull,
     QueueMetrics,
     QueueNotFound,
+    TooManyQueues,
 )
+from .queue import _is_number
 from .service import QueueService
 
 MAX_BODY_BYTES = 2 * 1024 * 1024  # a JSON-escaped 256 KiB payload fits with room to spare
 _LOG_ESCAPES = {c: f"\\x{c:02x}" for c in [*range(0x20), *range(0x7F, 0xA0)] if c != 0x0A}
+DRAIN_BYTES = 8 * 1024 * 1024  # most of a refused body we read and discard before closing
+DRAIN_SECONDS = 2.0  # longest we spend doing that
 POLL_SLICE = 0.25  # seconds; a long poll checks this often whether its client hung up
 
 _STATUS = [  # checked in order, so subclasses come before their parents
@@ -61,6 +65,7 @@ _STATUS = [  # checked in order, so subclasses come before their parents
     (QueueAlreadyExists, HTTPStatus.CONFLICT),
     (LeaseExpired, HTTPStatus.CONFLICT),
     (QueueFull, HTTPStatus.TOO_MANY_REQUESTS),
+    (TooManyQueues, HTTPStatus.TOO_MANY_REQUESTS),
 ]
 
 _Q = r"(?P<queue>[A-Za-z0-9_.-]{1,80})"
@@ -89,6 +94,7 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 60  # seconds a client may stay silent mid-request or between requests; long polls don't read the socket
     service: QueueService  # set by make_server
     quiet = True
+    drain_body = False  # set when a request is refused without reading its body
 
     def do_GET(self) -> None:
         self._dispatch("GET")
@@ -119,6 +125,8 @@ class Handler(BaseHTTPRequestHandler):
             raise _HttpError(HTTPStatus.NOT_FOUND, f"no route for {url.path}")
         except _HttpError as exc:
             self._send_json(exc.status, {"error": exc.status.phrase, "message": str(exc)})
+        except RecursionError:  # e.g. a list nested so deep that building an error message ran out of stack
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Bad Request", "message": "request is nested too deeply"})
         except QueueError as exc:
             status = next(s for cls, s in _STATUS if isinstance(exc, cls))
             self._send_json(status, {"error": type(exc).__name__, "message": str(exc)})
@@ -127,25 +135,28 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "InternalError", "message": "unexpected server error"})
 
+    def _refuse_body(self, status: HTTPStatus, message: str) -> NoReturn:
+        """Answer without reading the body, then hang up (see finish for why not at once)."""
+        self.close_connection = True  # the unread body would otherwise be read as the next request
+        self.drain_body = True
+        raise _HttpError(status, message)
+
     def _read_body(self) -> dict:
-        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
-            self.close_connection = True  # the chunks would otherwise be read as the next request
-            raise _HttpError(HTTPStatus.LENGTH_REQUIRED, "send a Content-Length; chunked bodies are not supported")
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = -1
-        if length < 0:  # read(-1) would read until the client hangs up, with no size limit
-            self.close_connection = True
-            raise _HttpError(HTTPStatus.BAD_REQUEST, "Content-Length must be a non-negative integer")
+        if "Transfer-Encoding" in self.headers:  # we only understand a plain Content-Length body
+            self._refuse_body(HTTPStatus.LENGTH_REQUIRED, "send a Content-Length; Transfer-Encoding is not supported")
+        lengths = self.headers.get_all("Content-Length", [])
+        # Two different Content-Lengths would let a body be read one way here and another way by a proxy in front.
+        if len(lengths) > 1 or (lengths and not (lengths[0].isascii() and lengths[0].isdigit())):
+            self._refuse_body(HTTPStatus.BAD_REQUEST, "send exactly one Content-Length, made of digits only")
+        digits = lengths[0].lstrip("0") if lengths else ""
+        length = int(digits or 0) if len(digits) <= 10 else MAX_BODY_BYTES + 1  # int() of thousands of digits would raise
         if length > MAX_BODY_BYTES:
-            self.close_connection = True  # the unread body would corrupt the next request
-            raise _HttpError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"request body over {MAX_BODY_BYTES} bytes")
+            self._refuse_body(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"request body over {MAX_BODY_BYTES} bytes")
         if length == 0:
             return {}
         try:
             body = json.loads(self.rfile.read(length))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (ValueError, RecursionError):  # not JSON, not UTF-8, an integer with too many digits, or nested too deep
             raise _HttpError(HTTPStatus.BAD_REQUEST, "request body must be JSON") from None
         if not isinstance(body, dict):
             raise _HttpError(HTTPStatus.BAD_REQUEST, "request body must be a JSON object")
@@ -177,8 +188,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _h_dead_letters(self, queue: str, query: dict, **_: object) -> None:
         raw = query.get("limit", ["100"])[0]
-        if not (raw.isascii() and raw.isdigit()):
-            raise InvalidArgument("limit must be a positive integer")
+        if not (raw.isascii() and raw.isdigit() and len(raw) <= 18):  # 18 digits always fit the C integer that islice needs
+            raise InvalidArgument("limit must be a positive integer of at most 18 digits")
         letters = self.service.dead_letters(queue, int(raw))
         self._send_json(HTTPStatus.OK, {"dead_letters": [_dead_letter_json(d) for d in letters]})
 
@@ -216,8 +227,7 @@ class Handler(BaseHTTPRequestHandler):
         hangs up less than one slice before a message arrives can still be leased it; the lease
         timeout covers that, as with SQS long polling.
         """
-        valid = isinstance(wait, (int, float)) and not isinstance(wait, bool) and math.isfinite(wait)
-        if not valid or not 0 <= wait <= MAX_WAIT_SECONDS:
+        if not _is_number(wait) or not 0 <= wait <= MAX_WAIT_SECONDS:
             raise InvalidArgument(f"wait_seconds must be between 0 and {MAX_WAIT_SECONDS}")
         give_up_at = time.monotonic() + wait
         while True:
@@ -248,6 +258,35 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def finish(self) -> None:
+        super().finish()  # sends the reply
+        if self.drain_body:
+            self._drain_body()
+
+    def _drain_body(self) -> None:
+        """After a refusal: stop sending, then read and throw away what the client is still sending.
+
+        Closing a socket that still holds unread data makes the OS reset the connection, and the
+        client can lose our reply (it sees a broken pipe instead of the 413). Both caps are needed,
+        or a client could keep this thread reading for ever. Past a cap we close anyway, so a client
+        that sends more than DRAIN_BYTES, or sends slowly, can still get a reset.
+        """
+        deadline = time.monotonic() + DRAIN_SECONDS
+        left = DRAIN_BYTES
+        try:
+            self.connection.shutdown(socket.SHUT_WR)  # the client reads our reply, then end-of-stream
+            while left > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.connection.settimeout(remaining)
+                chunk = self.connection.recv(min(65536, left))
+                if not chunk:  # the client has finished sending and closed
+                    break
+                left -= len(chunk)
+        except OSError:  # the wait ran out, or the client reset the connection
+            pass
+
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002 (stdlib signature)
         if not self.quiet:
             super().log_message(format, *args)
@@ -259,9 +298,13 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write(f"{self.address_string()} - {message}\n")
 
 
+class _Server(ThreadingHTTPServer):
+    request_queue_size = 128  # the default of 5 made busy clients wait for a SYN retransmit (0.6 to 2 s) in connection setup
+
+
 def make_server(service: QueueService, host: str = "127.0.0.1", port: int = 8080, quiet: bool = True) -> ThreadingHTTPServer:
     handler = type("BoundHandler", (Handler,), {"service": service, "quiet": quiet})
-    server = ThreadingHTTPServer((host, port), handler)
+    server = _Server((host, port), handler)
     server.daemon_threads = True
     return server
 

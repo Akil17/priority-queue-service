@@ -10,7 +10,7 @@ import urllib.request
 
 import pytest
 
-from pqs import QueueService
+from pqs import QueueService, http_api, service as service_module
 from pqs.http_api import MAX_BODY_BYTES, make_server
 from tests.conftest import FakeClock
 
@@ -316,3 +316,200 @@ def test_a_dead_lettered_binary_message_shows_as_base64(api):
     status, body = api("GET", "/queues/jobs/dead-letters")
     assert status == 200
     assert [(x["message_id"], x["payload"], x["payload_encoding"]) for x in body["dead_letters"]] == [(mid, BINARY_B64, "base64")]
+
+
+# ----- hostile numbers and JSON: always a 4xx answer, never a 500 or a traceback in the log -----
+
+# Raw JSON text, because json.dumps cannot write 1e999 or a 5000-digit integer. The second item is
+# the same value as it would appear in a query string.
+HOSTILE = {
+    "huge int": ("1" + "0" * 1000, "1" + "0" * 1000),  # too big for a float
+    "5000 digits": ("9" * 5000, "9" * 5000),  # past Python's limit for turning digits into an int
+    "infinity": ("1e999", "1e999"),  # Python's JSON reads this as float("inf")
+    "NaN": ("NaN", "NaN"),
+    "negative": ("-1", "-1"),
+    "true": ("true", "true"),
+    "string": ('"abc"', "abc"),
+    "null": ("null", "null"),
+    "list": ("[[1]]", "%5B%5B1%5D%5D"),
+}
+INT_SETTINGS = ["max_redeliveries", "max_payload_bytes", "max_dead_letters", "max_messages"]
+# method, path, numeric field: every number a client can send, on every route that takes one.
+NUMERIC_FIELDS = (
+    [("POST", "/queues", f) for f in ["visibility_timeout", *INT_SETTINGS]]
+    + [("PATCH", "/queues/jobs", f) for f in ["visibility_timeout", *INT_SETTINGS]]
+    + [
+        ("POST", "/queues/jobs/messages", "ttl_seconds"),
+        ("POST", "/queues/jobs/dequeue", "wait_seconds"),
+        ("GET", "/queues/jobs/dead-letters", "limit"),
+    ]
+)
+# Not errors: a plain-integer setting may be any size of integer (a huge limit just never bites),
+# and a null ttl_seconds means "never expires".
+ACCEPTED = {(f, "huge int") for f in INT_SETTINGS} | {("ttl_seconds", "null")}
+
+
+@pytest.mark.parametrize("value_name", HOSTILE)
+@pytest.mark.parametrize("method, path, field", NUMERIC_FIELDS, ids=[f"{m} {p} {f}" for m, p, f in NUMERIC_FIELDS])
+def test_hostile_numbers_get_4xx_not_500(api, capfd, method, path, field, value_name):
+    json_text, query_text = HOSTILE[value_name]
+    api("POST", "/queues", {"name": "jobs"})
+    if field == "limit":
+        status, body = api(method, f"{path}?limit={query_text}")
+    else:
+        others = {"/queues": '"name": "new", ', "/queues/jobs/messages": '"payload": "x", '}.get(path, "")
+        status, body = api(method, path, raw=f'{{{others}"{field}": {json_text}}}'.encode())
+    if (field, value_name) in ACCEPTED:
+        assert status in (200, 201)
+        assert api("GET", "/queues/jobs/metrics")[0] == 200  # and what was stored is usable
+        assert api("GET", "/metrics")[0] == 200
+    else:
+        assert 400 <= status < 500 and set(body) == {"error", "message"}
+    err = capfd.readouterr().err  # the server logs a traceback on any 500
+    assert "Traceback" not in err and "unhandled error" not in err
+
+
+DEEP = "[" * 200_000 + "]" * 200_000  # about 400 KB, under the body limit
+NESTED_IN = '{"payload": "x", "%s": ' + "[" * 70_000 + "]" * 70_000 + "}"  # parses, but is too deep to print in an error message
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [DEEP, NESTED_IN % "priority", NESTED_IN % "payload_encoding", '{"payload": "x", "priority": ' + DEEP + "}"],
+    ids=["whole body", "priority 70k deep", "payload_encoding 70k deep", "priority 200k deep"],
+)
+def test_deeply_nested_bodies_get_400_not_500(api, capfd, raw):
+    api("POST", "/queues", {"name": "jobs"})
+    status, body = api("POST", "/queues/jobs/messages", raw=raw.encode())
+    assert 400 <= status < 500 and set(body) == {"error", "message"}
+    err = capfd.readouterr().err
+    assert "Traceback" not in err and "unhandled error" not in err
+
+
+@pytest.mark.parametrize("limit, status", [("9" * 18, 200), ("9" * 19, 400), ("9223372036854775808", 400), ("0", 400)])
+def test_dead_letter_limit_is_bounded_before_it_is_converted(api, limit, status):
+    api("POST", "/queues", {"name": "jobs"})
+    assert api("GET", f"/queues/jobs/dead-letters?limit={limit}")[0] == status
+
+
+# ----- request framing: one Content-Length, digits only -----
+
+
+def raw_exchange(port, request, wait=3.0):
+    """Send raw bytes and read until the server closes. Returns (everything received, whether it closed)."""
+    sock = socket.create_connection(("127.0.0.1", port), timeout=wait)
+    sock.sendall(request)
+    received = b""
+    try:
+        while chunk := sock.recv(65536):
+            received += chunk
+        closed = True
+    except TimeoutError:  # the server kept the connection open
+        closed = False
+    sock.close()
+    return received, closed
+
+
+def test_two_content_lengths_are_refused_and_nothing_is_smuggled(api):
+    api("POST", "/queues", {"name": "jobs"})
+    body = b"{}   GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"  # a server that believes the first length (5) sees two requests
+    request = b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+    reply, closed = raw_exchange(api.port, request)
+    assert reply.count(b"HTTP/1.1 ") == 1 and reply.startswith(b"HTTP/1.1 400")
+    assert closed
+
+
+@pytest.mark.parametrize("length", ["+5", "5_0", "5 ", " 5 ", "0x5", "5.0", "-5", "abc", "", "²"])
+def test_a_content_length_that_is_not_plain_digits_is_refused(api, length):
+    request = b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\nContent-Length: " + length.encode("latin-1") + b"\r\n\r\n{}   "
+    reply, closed = raw_exchange(api.port, request)
+    assert reply.startswith(b"HTTP/1.1 400") and closed
+
+
+@pytest.mark.parametrize("coding", ["gzip", "identity", "chunked"])
+def test_any_transfer_encoding_is_refused_with_411(api, coding):
+    body = b'{"wait_seconds": 0}'
+    request = b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: %s\r\nContent-Length: %d\r\n\r\n%s" % (coding.encode(), len(body), body)
+    reply, closed = raw_exchange(api.port, request)
+    assert reply.startswith(b"HTTP/1.1 411") and closed
+
+
+def test_a_5000_digit_content_length_is_413_not_500(api, capfd):
+    request = b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\nContent-Length: " + b"9" * 5000 + b"\r\n\r\n"
+    reply, closed = raw_exchange(api.port, request)
+    assert reply.startswith(b"HTTP/1.1 413") and closed
+    assert "Traceback" not in capfd.readouterr().err
+
+
+def test_a_content_length_with_leading_zeros_is_still_read(api):
+    api("POST", "/queues", {"name": "jobs"})
+    request = b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\nContent-Length: 000000000000019\r\nConnection: close\r\n\r\n" + b'{"wait_seconds": 0}'
+    reply, _ = raw_exchange(api.port, request)
+    assert reply.startswith(b"HTTP/1.1 204")
+
+
+# ----- a refused body still gets its answer -----
+
+
+def test_a_body_over_the_limit_gets_its_413_even_when_the_client_sends_all_of_it(api):
+    body = b"x" * 6_300_000  # a client that starts sending before it reads must still see the 413
+    request = b"POST /queues/jobs/messages HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+    reply, closed = raw_exchange(api.port, request, wait=10)
+    assert reply.startswith(b"HTTP/1.1 413") and closed
+
+
+def test_a_big_chunked_body_still_gets_its_411(api):
+    chunk = b"%x\r\n%s\r\n" % (65536, b"x" * 65536)
+    request = b"POST /queues/jobs/messages HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + chunk * 50 + b"0\r\n\r\n"
+    reply, closed = raw_exchange(api.port, request, wait=10)
+    assert reply.startswith(b"HTTP/1.1 411") and closed
+
+
+def _keep_sending_after_a_413(port, chunk, pause, give_up_after):
+    """Announce a too-big body, read the 413, then keep sending. Returns (seconds until a send failed or None, bytes sent)."""
+    sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+    sock.sendall(b"POST /queues/jobs/messages HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % (MAX_BODY_BYTES + 1))
+    assert sock.recv(4096).startswith(b"HTTP/1.1 413")
+    start = time.monotonic()
+    sent = 0
+    try:
+        while time.monotonic() - start < give_up_after:
+            sock.sendall(chunk)
+            sent += len(chunk)
+            time.sleep(pause)
+    except OSError:  # the server closed the connection (a broken pipe or a reset)
+        return time.monotonic() - start, sent
+    finally:
+        sock.close()
+    return None, sent
+
+
+def test_a_client_that_trickles_is_cut_off_at_the_time_cap(api, monkeypatch):
+    monkeypatch.setattr(http_api, "DRAIN_SECONDS", 0.4)
+    cut_off_after, sent = _keep_sending_after_a_413(api.port, b"x", pause=0.05, give_up_after=5)
+    assert cut_off_after is not None and cut_off_after < 2.0  # one byte every 50 ms never reaches the byte cap
+    assert sent > 1  # and for a while the server did read it
+
+
+def test_a_client_that_floods_is_cut_off_at_the_byte_cap(api, monkeypatch):
+    monkeypatch.setattr(http_api, "DRAIN_BYTES", 200_000)
+    monkeypatch.setattr(http_api, "DRAIN_SECONDS", 30)  # so only the byte cap can end it
+    cut_off_after, sent = _keep_sending_after_a_413(api.port, b"x" * 65536, pause=0, give_up_after=10)
+    assert cut_off_after is not None and cut_off_after < 5.0
+
+
+def test_the_server_listens_with_a_backlog_of_128():
+    server = make_server(QueueService(), port=0)
+    try:
+        assert server.request_queue_size == 128  # socketserver's default of 5 made new connections wait on busy runs
+    finally:
+        server.server_close()
+
+
+def test_too_many_queues_answers_429(api, monkeypatch):
+    monkeypatch.setattr(service_module, "MAX_QUEUES", 1)
+    assert api("POST", "/queues", {"name": "a"})[0] == 201
+    status, err = api("POST", "/queues", {"name": "b"})
+    assert (status, err["error"]) == (429, "TooManyQueues")
+    assert api("POST", "/queues", {"name": "a"})[0] == 409  # a duplicate is still a conflict
+    assert api("GET", "/queues") == (200, {"queues": ["a"]})
