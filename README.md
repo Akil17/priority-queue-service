@@ -141,6 +141,17 @@ The service does not solve two related problems:
 
 ## Testing
 
+The brief names four hard cases. Each has tests, all in `tests/`:
+
+| Hard case | What is checked | Tests |
+|---|---|---|
+| Concurrent access | 8 producers and 8 consumers, 16,000 messages, each delivered once. Then consumers that crash and nack at random while another thread checks the bookkeeping. | `test_concurrent_producers_and_consumers_deliver_each_message_exactly_once` (test_concurrency.py)<br>`test_crashing_consumers_never_lose_or_double_settle_a_message` (test_concurrency.py) |
+| Timeout expiry | Hidden until exactly the deadline, then redelivered. A waiting consumer wakes at the deadline. The outcome doesn't depend on when the next call comes. | `test_dequeued_message_is_hidden_until_its_lease_runs_out` (test_delivery.py)<br>`test_waiting_consumer_wakes_when_a_lease_runs_out` (test_concurrency.py)<br>`test_timeout_outcome_does_not_depend_on_when_anyone_looks` (test_delivery.py) |
+| DLQ overflow | I read this two ways and tested both: a message going past the retry limit (at N, N + 1 and 0), and the dead-letter store itself filling up. | `test_retry_limit_boundary` (test_delivery.py)<br>`test_zero_redeliveries_dead_letters_on_the_first_failure` (test_delivery.py)<br>`test_full_dead_letter_store_drops_the_oldest_and_counts_it` (test_delivery.py) |
+| Priority inversion | A HIGH message whose lease just ran out beats a waiting LOW one. A late HIGH message jumps a long LOW backlog. Concurrent consumers each see priority order. | `test_expired_lease_goes_back_before_the_next_pick` (test_ordering.py)<br>`test_a_late_high_message_jumps_a_long_low_backlog` (test_ordering.py)<br>`test_each_consumer_sees_priority_then_fifo_order` (test_concurrency.py) |
+
+How the suite is built:
+
 - **Exact rules on a fake clock** (`test_ordering.py`, `test_delivery.py`, `test_metrics.py`): priority, FIFO, redelivery order, the timeout boundary (exactly at the deadline counts as expired), and every ack and nack rule. Also the retry limit at N, N + 1 and 0, a full dead-letter store, the size limit at its boundary, TTL in every state, and input checks.
 - **Model-based test** (`test_model.py`): 300 random seeds of 200 operations each are run against a reference model that shares no code with the queue and finds the next message by sorting everything. Every dequeue result, ack and nack outcome, refused enqueue, and metric must match at every step. Half the runs use a small size limit, and 146 of the 300 runs refuse at least one enqueue.
 - **Concurrency on the real clock** (`test_concurrency.py`):
