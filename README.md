@@ -25,9 +25,9 @@ flowchart LR
 | Storage | In memory | Nothing survives a restart | The brief is about ordering, leases and thread safety. The durable design is under Durability. |
 | Ordering | Strict priority, with one heap per priority ordered by arrival | LOW can starve under constant HIGH traffic | A message that comes back after a timeout keeps its place in line, which a plain FIFO list can't do. |
 | Locking | One lock per queue | No parallel work inside one queue | A dequeue changes several structures together. Measured at about 70,000 messages/s with 8 threads, and the interpreter lock caps one queue anyway. |
-| Timeouts | No background threads. Every call first applies the timeouts that are due | One call can pay for a burst (about 86 ms for 100,000 timeouts at once) | State is exact whenever anyone looks, and tests run on a fake clock. |
-| Acknowledge | By message id, with an optional receipt for each delivery | Without the receipt, a late ack can remove another consumer's delivery | The brief says ack by id. The receipt closes the gap for callers who pass it. |
-| Limits | A full queue refuses new messages. A full dead-letter store drops its oldest entry | Producers must handle a refusal, and old dead letters can be lost | Memory stays bounded, and every refusal and drop is counted. |
+| Timeouts | No background threads. Every call first applies the timeouts that are due | One call can pay for a burst (about [[B100]] ms for 100,000 timeouts at once) | State is exact whenever anyone looks, and tests run on a fake clock. |
+| Acknowledge | By message id plus the receipt of that delivery, both required | Consumers must keep the receipt until they ack | The id alone can't tell two deliveries of one message apart, so a late ack could remove a message another consumer is working on. |
+| Limits | A queue is capped by message count and by payload bytes, and refuses new messages when full. A full dead-letter store drops its oldest entry | Producers must handle a refusal, and old dead letters can be lost | Memory stays bounded, and every refusal and drop is counted. |
 | Metrics | Counters updated on every change | A little bookkeeping on each operation | Reading metrics never scans the queue. |
 
 Each decision is explained below, with the assumptions behind it.
@@ -36,10 +36,11 @@ Each decision is explained below, with the assumptions behind it.
 
 ```bash
 python3 -m pip install pytest      # only needed for the tests
-python3 -m pytest                  # 447 tests, about 7 s
+python3 -m pytest                  # [[TESTS]] tests, about [[SECS]] s
 python3 -m stubs.demo              # producers + randomly crashing consumers, then checks nothing was lost
 python3 -m bench.measure           # memory per message, throughput and timeout bursts, about 6 s
-python3 -m tools.planted_bugs      # plants 12 bugs one at a time and checks the tests catch each, about 1 min
+python3 -m bench.http_latency      # latency of enqueue, dequeue and ack over HTTP, about 2 s
+python3 -m tools.planted_bugs      # plants 18 bugs one at a time; each must be caught by the test written for it, about 5 min
 
 python3 -m pqs --port 8080         # HTTP service
 python3 -m stubs.producer --count 500 --visibility-timeout 1     # in another terminal
@@ -51,16 +52,18 @@ curl -s localhost:8080/metrics
 
 | Operation | Library (`QueueService`) | HTTP |
 |---|---|---|
-| Create queue | `create_queue(name, visibility_timeout=30, max_redeliveries=5, max_payload_bytes=262144, max_dead_letters=10000, max_messages=1000000)` | `POST /queues` |
+| Create queue | `create_queue(name, visibility_timeout=30, max_redeliveries=5, max_payload_bytes=262144, max_dead_letters=10000, max_messages=1000000, max_bytes=1073741824)` | `POST /queues` |
 | Change settings | `configure_queue(name, **settings)` | `PATCH /queues/{q}` |
 | Enqueue | `enqueue(name, payload, priority="MEDIUM", ttl_seconds=None)` → message id | `POST /queues/{q}/messages` → 201 |
 | Dequeue | `dequeue(name, wait_seconds=0)` → `Delivery` or `None` | `POST /queues/{q}/dequeue` → 200, or 204 if empty |
-| Acknowledge | `ack(name, message_id, receipt=None)` | `POST /queues/{q}/messages/{id}/ack` |
-| Negative ack | `nack(name, message_id, receipt=None)` → `"requeued"`, `"dead_lettered"` or `"expired"` | `POST /queues/{q}/messages/{id}/nack` |
+| Acknowledge | `ack(name, message_id, receipt)` | `POST /queues/{q}/messages/{id}/ack` |
+| Negative ack | `nack(name, message_id, receipt)` → `"requeued"`, `"dead_lettered"` or `"expired"` | `POST /queues/{q}/messages/{id}/nack` |
 | Dead letters | `dead_letters(name, limit=100)` | `GET /queues/{q}/dead-letters?limit=N` |
 | Metrics | `metrics(name)` (JSON snapshot), `prometheus()` | `GET /queues/{q}/metrics`, `GET /metrics` |
 
-A `Delivery` carries `message_id`, `payload`, `priority`, `receipt` (identifies this particular delivery) and `attempt` (1 on first delivery). `wait_seconds` (up to 20) turns dequeue into a long poll. Errors map to HTTP as follows: bad input is 400, a payload that is too large is 413, an unknown queue or message is 404, a duplicate queue or an expired lease is 409, and a full queue is 429. Request bodies need a `Content-Length`; chunked bodies get 411.
+A `Delivery` carries `message_id`, `payload`, `priority`, `receipt` (identifies this particular delivery) and `attempt` (1 on first delivery). An ack or nack must pass that receipt back. `wait_seconds` (up to 20) turns dequeue into a long poll. Over HTTP a payload is text. To send bytes, add `"payload_encoding": "base64"`; dequeue returns bytes the same way.
+
+Errors map to HTTP as follows: bad input is 400, a payload that is too large is 413, an unknown queue or message is 404, a duplicate queue or an expired lease is 409, and a full queue or too many queues is 429. A request body needs exactly one `Content-Length`, made of digits only; any `Transfer-Encoding` gets 411. A request refused without its body being read still gets its answer before the connection closes.
 
 ## Assumptions
 
@@ -68,19 +71,25 @@ The brief leaves these points open. These are the rules I chose, each with the o
 
 1. **Strict priority.** HIGH is always served before MEDIUM, and MEDIUM before LOW. LOW can starve if HIGH traffic never stops. To change: `Queue._pop_ready` (weighted round-robin or aging would go there).
 2. **A redelivered message keeps its original place** in its priority line. It is still ordered by first arrival, so it is next in line ahead of newer messages. To change: `Queue._fail` (give it a new sequence number to send it to the back).
-3. **A late ack from an earlier delivery is refused.** Acknowledge is by message ID, as the brief says. Each delivery also carries a receipt, which the consumer passes back with its ack.
+3. **A late ack from an earlier delivery is refused.** Acknowledge is by message ID, as the brief says, and it must also carry the receipt of the delivery being acknowledged.
+   - The ID alone can't tell two deliveries of one message apart. If consumer A's lease runs out and the message goes to consumer B, an ID-only ack from A would remove the message B is working on. So the receipt is required, and an ack without one is refused with 400.
    - A consumer whose lease ran out gets 409 `LeaseExpired`. The message is redelivered, which is the at-least-once behaviour.
-   - If the message has since gone to a second consumer, the first consumer's ack with its old receipt gets 409 `StaleReceipt`, and the second consumer's delivery is untouched.
-   - The receipt is optional. An ack with the ID alone cannot be told apart from the current holder's, so it is accepted while anyone holds the message. The stubs always pass the receipt.
+   - If the message has since gone to a second consumer, the first consumer's ack gets 409 `StaleReceipt`, and the second consumer's delivery is untouched.
    - To change: `Queue._held`.
 4. **The retry limit counts redeliveries.** With `max_redeliveries = N`, a message is delivered at most N + 1 times. The failure after the last allowed redelivery moves it to the dead-letter store. A failure is a lease running out or a nack. To change: `Queue._fail`.
 5. **A message whose TTL passes is deleted and counted** (`pq_expired_total`), not dead-lettered. The dead-letter store is for messages that failed processing and need someone to look at them; an expired message is one the producer said is useless after that time. If its TTL passes while it is in flight, the consumer can still ack it. If that delivery then fails, the message expires instead of being retried. A lease that runs out counts as failing at its deadline, not when the service next looks, so the outcome (retry, dead-letter or expire) never depends on when the next call happens. To change: `Queue._fail` and `Queue._housekeep`.
 6. **TTL is relative** (`ttl_seconds`). In this in-memory version it is measured on a monotonic clock, so wall-clock changes don't affect it. A monotonic clock restarts with the machine, so a durable version has to store times differently (see Durability).
-7. **A queue has a size limit** (`max_messages`, default 1 million, counting ready and in-flight messages). A full queue refuses the enqueue with `QueueFull` (HTTP 429) and counts it in `pq_enqueue_rejected_total`, so the producer knows and can retry. Accepting everything instead ends with the process running out of memory and losing every message. To change: `Queue.enqueue`.
+7. **A queue has size limits, and refuses new messages when full.**
+   - `max_messages` (default 1 million) counts ready and in-flight messages. `max_bytes` (default 1 GiB) counts their payload bytes. A message count alone does not bound memory: 1 million messages of 256 KiB each would be 244 GiB.
+   - `max_payload_bytes` can be lowered per queue but not raised above 256 KiB, which is the size the HTTP request cap is built for.
+   - A full queue refuses the enqueue with `QueueFull` (HTTP 429) and counts it in `pq_enqueue_rejected_total`, so the producer knows and can retry. Accepting everything instead ends with the process running out of memory and losing every message.
+   - The service holds at most 1,000 queues (`TooManyQueues`, HTTP 429).
+   - To change: `Queue.enqueue`.
 8. **The dead-letter store is bounded, and when full it drops its oldest entry** (`max_dead_letters`, default 10,000). Each drop is counted in `pq_dead_letters_dropped_total`.
    - Growing without limit would let one producer of poison messages take the process down.
    - Refusing to dead-letter would leave poison messages cycling in the main queue.
    - Dropping the oldest keeps the newest failures, which are the ones someone debugging wants. A production version keeps dead letters on disk and alerts on the dropped counter.
+   - Dead letters are not counted in `max_bytes`. At the defaults the store can hold 10,000 messages of 256 KiB, about 2.4 GiB, so lower `max_dead_letters` for queues with large payloads.
    - To change: `Queue._trim_dead`.
 9. **Dead letters can be read but not consumed.** The brief calls it a dead-letter queue; here it is a store that can be listed (`dead_letters`). Putting dead letters back in the main queue (redrive) and deleting them are not built. To add: a `redrive` method next to `Queue.dead_letters`.
 
@@ -136,8 +145,8 @@ stateDiagram-v2
 
 - **One lock per queue.** A dequeue changes the ready heaps, the lease heap and several counters together, and one lock keeps them consistent with little code to reason about. Different queues never share a lock. The service's own lock covers only creating and finding queues.
 - **Why not finer locks.** The global interpreter lock in standard CPython caps a single queue anyway. Measured with `bench/measure.py` (Python 3.14, Apple silicon, no HTTP): about 170,000 enqueue→dequeue→ack cycles per second on one thread, and about 70,000 messages per second with 4 producers and 4 consumers on one queue. Splitting the lock would add risk without adding throughput here. The real way to scale is more queues, or partitions (see below).
-- **No background threads.** Every public method starts with `_housekeep(now)`, which returns expired leases to the line, dead-letters or expires what is due, and compacts heaps. State is therefore correct whenever anyone looks at it, including a metrics scrape on an idle queue. Tests can drive time with a fake clock.
-- **Long-poll dequeue** waits on a condition variable and is woken by enqueues and requeues. With no background thread to wake it when a lease runs out, a waiter sleeps no longer than the next lease deadline. Each new lease also wakes one waiter, so a waiter that went to sleep before that lease existed learns its deadline.
+- **No background threads.** Every public method starts with `_housekeep(now)`, which returns expired leases to the line, dead-letters or expires what is due, and compacts heaps. State is therefore correct whenever anyone looks at it, including a metrics scrape on an idle queue. Tests can drive time with a fake clock. Clearing a large burst takes real time, so a new lease or TTL is timed from a second clock reading taken after the cleanup.
+- **Long-poll dequeue** waits on a condition variable and is woken by enqueues and requeues. With no background thread to wake it when a lease runs out, the rule is: no waiter sleeps past the earliest live lease deadline. Each waiter caps its sleep at that deadline, and a new lease that becomes the earliest wakes every waiter. An earlier version woke one waiter, and a review showed the deadline was lost if that waiter gave up first.
 - **Over HTTP**, a long poll waits in 0.25 s slices and stops if the client hung up, so a client that gave up isn't handed the next message.
 - **Ids are made outside the lock.** `uuid4` makes a system call, so it is kept out of the critical section.
 - **Why consumers long-poll instead of spinning.** In an early prototype, consumers spinning on an empty queue made producers 400× slower. Each producer had to wait a full interpreter switch interval to get the interpreter lock back after its system call. In this code the cost is smaller (about 70,000 down to 43,000–53,000 messages/s across runs of `bench/measure.py`), because every dequeue call itself makes a system call and so hands the interpreter lock back. The cost of spinning depends on details like that, and it burns CPU either way, so dequeue can block and the consumer stubs use it.
@@ -166,16 +175,18 @@ The service does not solve two related problems:
 | `pq_messages_in_flight{queue}` | gauge | Messages In Flight | counter, O(1) |
 | `pq_oldest_message_age_seconds{queue}` | gauge | Oldest Message Age: oldest ready message, not in flight, not expired | top of 3 heaps, amortized O(1) |
 | `pq_enqueued_total`, `pq_acked_total{queue,priority}` | counter | Throughput: `rate(pq_acked_total[1m])` | O(1) |
+| `pq_enqueue_rate_per_second`, `pq_ack_rate_per_second{queue}` | gauge | Throughput as a per-second figure, averaged over the last 60 s | 60 buckets per read |
+| `pq_stored_bytes{queue}` | gauge | Payload bytes of ready and in-flight messages, to compare with `max_bytes` | counter, O(1) |
 | `pq_wait_seconds{queue,priority}` | histogram | Time from enqueue to first delivery. Shows whether there are enough consumers, per priority | O(log 11 buckets) per first delivery |
 | `pq_dead_lettered_total{queue}` | counter | Failures / DLQ | O(1) |
 | `pq_enqueue_rejected_total{queue}` | counter | Enqueues refused because the queue was full | O(1) |
 | `pq_redelivered_total{queue,reason}` | counter | Retries, split by `timeout` and `nack` | O(1) |
 | `pq_expired_total`, `pq_dead_letters_dropped_total`, `pq_dead_letter_messages` | counter, counter, gauge | Where messages went that were never acked | O(1) |
 
-- **Throughput as counters.** Prometheus works rates out from counters, which is cheaper and more accurate than the service doing it. The JSON snapshot also gives `enqueue_rate_per_second` and `ack_rate_per_second` over the last 60 s from one-second buckets, for anyone reading the API directly.
+- **Throughput two ways.** The counters are the accurate source, because Prometheus works rates out from them. The brief asks for a per-second rate, so `/metrics` and the JSON snapshot also give enqueue and ack per second over the last 60 s, from one-second buckets.
 - **Oldest age.** It is measured from first enqueue, so a message that keeps failing looks old. That makes a stuck message easy to spot.
 - **Wait time.** `pq_wait_seconds` is observed once per message, at its first delivery, so a redelivery doesn't count the same wait again. The buckets run from 1 ms to 300 s.
-- **Cost.** Nothing in the metrics path scans the queue.
+- **Cost.** Reading metrics does not scan the stored messages, because counts come from counters. Like every other call, a read first applies the timeouts that are due, and it drops dead entries from the top of the three ready heaps. Each of those is paid for once per message, not once per read.
 
 ## Extending it
 
@@ -205,15 +216,17 @@ The brief names four hard cases. Each has tests, all in `tests/`:
 How the suite is built:
 
 - **Exact rules on a fake clock** (`test_ordering.py`, `test_delivery.py`, `test_metrics.py`): priority, FIFO, redelivery order, the timeout boundary (exactly at the deadline counts as expired), and every ack and nack rule. Also the retry limit at N, N + 1 and 0, a full dead-letter store, the size limit at its boundary, TTL in every state, and input checks.
-- **Model-based test** (`test_model.py`): 300 random seeds of 200 operations each are run against a reference model that shares no code with the queue and finds the next message by sorting everything. Every dequeue result, ack and nack outcome, refused enqueue, and metric must match at every step. Half the runs use a small size limit, and 146 of the 300 runs refuse at least one enqueue.
+- **Model-based test** (`test_model.py`): 300 random seeds of 200 operations each are run against a reference model that shares no code with the queue and finds the next message by sorting everything. Every dequeue result, ack and nack outcome, refused enqueue, and metric must match at every step. The runs change settings part-way and use small message and byte limits: [[SEEDS_MSG]] of the 300 runs refuse at least one enqueue for the message limit and [[SEEDS_BYTES]] for the byte limit.
 - **Concurrency on the real clock** (`test_concurrency.py`):
   - 8 producers and 8 consumers deliver 16,000 messages exactly once. This holds because the lease is far longer than the test.
   - Concurrent consumers each see priority order.
   - Consumers that crash and nack at random under 50 ms leases are checked for conservation: every message ends acked or dead-lettered, never both, while another thread checks the bookkeeping throughout.
-  - Long-poll wake-ups: on enqueue, at a lease deadline, with no lost wake-ups across 5 waiters.
+  - Long-poll wake-ups: on enqueue, at a lease deadline, with no lost wake-ups across 5 waiters, and when the one waiter that knew the deadline gives up early.
+  - A mixed run with producers, consumers, a thread changing settings and a thread reading metrics and dead letters, ending with the same conservation check.
   - Every thread joins with a time limit, so a deadlock fails the test instead of hanging the run.
 - **Invariant checker** (`Queue.check_invariants`): runs after every fake-clock test and during the concurrency tests. It checks counts against stored messages, one heap entry per ready message, a lease entry for every in-flight message, and enqueued = ready + in flight + acked + dead + expired.
-- **Do the tests catch bugs?** `tools/planted_bugs.py` plants 12 bugs one at a time, each in a fresh copy of the code, and runs the suite against it. All 12 are caught:
+- **What a fake clock can't see.** On a fake clock no time passes inside a call, so the suite could not see that a lease was timed from before a slow cleanup. An outside review found it. The test clock can now jump between two readings inside one call (`FakeClock.pass_after_next_reading`), and two tests use it.
+- **Do the tests catch bugs?** `tools/planted_bugs.py` plants 18 bugs one at a time, each in a fresh copy of the code, and runs the suite against it. A bug counts as caught only if the test written for it fails, so an unrelated or flaky failure can't hide a bug that survived. All 18 are caught:
   - a redelivered message goes to the back of the line
   - `<` instead of `<=` at the lease deadline
   - the retry limit off by one
@@ -223,26 +236,25 @@ How the suite is built:
   - the timeout check skipped on dequeue
   - no wake-up on enqueue
   - a timeout judged at the time of the next call instead of at the lease deadline
-  - no wake-up when a lease is created
+  - no wake-up when a lease becomes the earliest deadline
   - the size check run before timed-out and expired messages are cleared
   - the wait-time metric counting redeliveries
-- **HTTP** (`test_http.py`): a real server on a free port; routes, status codes, bad JSON and oversized bodies.
-- **Repeats:** the full suite was run 20 times in a row to catch flaky timing, with no failures: `for i in $(seq 20); do python3 -m pytest || break; done`.
+  - a lease timed from before the cleanup
+  - a TTL timed from before the cleanup
+  - a new earliest lease waking one waiter instead of all
+  - the byte check run before the cleanup
+  - bytes not given back when a message is acked
+  - an ack without a receipt accepted
+- **HTTP** (`test_http.py`): a real server on a free port; routes, status codes, bad JSON and oversized bodies. One table test sends hostile values (a 1,000-digit number, infinity, NaN, deep nesting and others) to every numeric field on every route and requires a 4xx answer with no traceback in the server log. Raw-socket tests cover duplicate and malformed `Content-Length` headers and uploads that are refused part-way.
+- **Repeats:** the full suite was run [[REPEATS]] times in a row to catch flaky timing, with no failures: `for i in $(seq [[REPEATS]]); do python3 -m pytest || break; done`.
 - **On every push:** GitHub runs the tests and the demo on Python 3.11 and 3.14 (`.github/workflows/tests.yml`).
-- **Independent review:** a separate AI reviewer was given only the brief and the code. It found 4 problems; none of them lost or corrupted a message, and each now has a regression test:
-  - a second waiting consumer slept through a lease running out
-  - whether a message ended up dead-lettered or expired depended on when the next call came
-  - `dead_letters()` skipped the timeout check
-  - some HTTP inputs got 500 instead of 400, and a chunked body broke the connection
-- **Second review:** a later AI review graded the submission against the brief. It found nothing wrong in the queue logic, but it found gaps around it, all now fixed:
-  - a durability claim that could not work as written: lease times are kept on a clock that restarts with the machine
-  - no size limit, so producers could fill memory
-  - no wait-time metric
-  - choices that were made but not listed as assumptions (7 to 9 above)
+- **Reviews.** The code went through four AI review rounds: a separate reviewer given only the brief and the code, a review against the brief's grading points, and two outside reviews run apart from the build session. [REVIEWS.md](REVIEWS.md) lists every finding with its fix and the test that now covers it. The two most serious were timing bugs the suite had missed:
+  - a new lease was timed from before a slow cleanup, so with a short visibility timeout an immediate ack could be refused
+  - a waiting consumer could sleep past a lease deadline when the one waiter that knew about it gave up first
 
 ## Scaling, durability and node failure
 
-**Capacity first.** One waiting message with a 1 KB payload takes about 1.4 KB of memory here (1,408 bytes, measured by `bench/measure.py`).
+**Capacity first.** One waiting message with a 1 KiB payload takes about 1.4 KB of memory here ([[MEM]] bytes, measured by `bench/measure.py`). The table assumes payloads of that size. Larger payloads are bounded by `max_bytes`, 1 GiB of payload by default.
 
 | Waiting messages | Memory |
 |---|---|
@@ -261,7 +273,7 @@ For rates, a day is about 100,000 seconds. So 1 million messages a day is only a
 
 **Durability.**
 - *Today:* nothing survives a restart. While the process runs, nothing is dropped silently. Messages that fail N + 1 times are dead-lettered, expired ones are counted, an enqueue to a full queue is refused with an error, and if the bounded dead-letter store fills, its oldest entries are dropped and counted.
-- *Production:* append a log record (ENQUEUED with payload, DELIVERED, ACKED, REQUEUED, DEAD, EXPIRED) before replying. Flush the disk once every few ms for everything written since (group commit), not once per message. Replay the log on start, with periodic snapshots so start-up stays short. The promise becomes: once Enqueue returns, the message survives a crash.
+- *Production:* append a log record (ENQUEUED with payload, DELIVERED, ACKED, REQUEUED, DEAD, EXPIRED) before replying. Flush the disk once every few ms for everything written since (group commit), not once per message. Replay the log on start, with periodic snapshots so start-up stays short. The promise becomes: once Enqueue returns, the message survives a crash. A reply waits for that flush and, once the log is replicated, for a majority of the copies to hold the record. That covers dequeue as well as enqueue and ack: granting a lease is a state change, and a new owner must know which messages were out.
 - *Clocks across a restart.* This code times leases and TTLs on a monotonic clock, which restarts with the machine, so those numbers mean nothing in a log.
   - A durable version writes each TTL expiry as wall-clock time. It is then only as accurate as the machines' clock sync.
   - It does not trust logged lease deadlines. After a restart or failover, every message that was in flight is treated as timed out and goes back in line.
@@ -282,18 +294,22 @@ For rates, a day is about 100,000 seconds. So 1 million messages a day is only a
 - A long poll that was open on the dead node fails, and the consumer reconnects.
 
 **Latency target (p95 < 100 ms in a region).**
-- The queue operations themselves take microseconds.
+- Measured over HTTP on one machine (`bench/http_latency.py`: 8 producers and 8 consumers, 4,000 messages, connections kept open): p95 is about [[P95]] ms and p99 about [[P99]] ms for enqueue, dequeue and ack, and the slowest call took about [[MAXMS]] ms.
+- That is localhost. A real region adds network time, which I have not measured.
 - A durable version adds a group-commit flush (a few ms) and one replication round trip within the region (about 1 ms, an estimate).
 - Long-poll time is waiting, not latency, so it is left out.
-- The stdlib HTTP server is the weak spot. A production server would use an async or compiled HTTP or gRPC stack.
+- The listen backlog matters. With Python's default of 5 waiting connections, and clients that open a new connection for every call, about 1% of calls took 30 ms or more and a few took up to 2 s, all in connection setup. The server now uses 128, which removed that tail in 10 of 10 runs.
+- The stdlib HTTP server is still the weak spot. A production server would use an async or compiled HTTP or gRPC stack.
 
 **Known limits of this version.**
 - A client that hangs up less than 0.25 s before a message arrives can still be leased it. The message comes back after its visibility timeout, and that attempt counts, as with SQS long polling.
 - The HTTP server uses one thread per open connection, so thousands of idle long polls mean thousands of threads.
 - **A burst of timeouts is paid for by one call.** Timed-out messages are put back in line by the next call on that queue, which holds the queue's lock while it does so.
-  - It costs about 1 microsecond per message, so it only shows when a very large number of leases run out together, for example when every consumer dies at once. Measured by `bench/measure.py`: about 86 ms for 100,000 messages and about 425 ms for 400,000.
+  - It costs about 1 microsecond per message, so it only shows when a very large number of leases run out together, for example when every consumer dies at once. Measured by `bench/measure.py`: about [[B100]] ms for 100,000 messages and about [[B400]] ms for 400,000.
   - It is one slow call, not a slower queue: each timeout is paid for once.
   - Spreading the work over several calls would bound the pause. But then a dequeue could serve a LOW message while a timed-out HIGH one was still waiting to go back, so I kept the exact rule. A production version would use a background sweeper and accept that small window.
+- **A new earliest lease wakes every waiting consumer.** When nothing else is in flight, each dequeue wakes all the consumers that are long-polling on that queue, and all but one go back to sleep. It keeps the wake-up rule simple enough to check by reading, at a cost that grows with the number of waiters. A timer thread would remove it.
+- **A refused upload can still see a reset past 8 MiB or 2 s.** The server reads and discards a refused body so the client can read the answer, but only up to those caps.
 
 ## What I would add with more time
 
@@ -313,8 +329,9 @@ I used Claude Code throughout. AI wrote most of the code, so the effort went int
   - a reference model that shares no code with the queue, run over 300 random seeds
   - planted bugs, to show the tests catch them (`tools/planted_bugs.py`)
   - concurrency tests with time limits
-  - an independent AI review of the code, and a later AI review against the brief
+  - four AI reviews, two of them run apart from the build session (`REVIEWS.md`)
 - **Where AI was wrong, and how it was caught:**
+  - Two timing bugs passed every test, because a fake clock doesn't move inside a call. Outside reviews found both: a lease timed from before a slow cleanup, and a waiting consumer that slept past a lease deadline.
   - An early design note put a timed-out message back at the front of a FIFO list, which breaks ordering. A review caught it with the A, B, C example above, and it is why each priority is a heap.
   - The first README quoted throughput figures from the prototype, not from this code. They were re-measured.
   - The first README said lease deadlines in a log would survive a restart, which a monotonic clock can't do. The second review caught it.
