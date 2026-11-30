@@ -8,7 +8,7 @@ import random
 import threading
 import time
 
-from pqs import LeaseExpired, Priority, Queue, QueueConfig
+from pqs import LeaseExpired, Priority, Queue, QueueConfig, QueueFull
 
 JOIN_LIMIT = 30.0  # seconds; far above the normal run time of each test
 
@@ -142,6 +142,79 @@ def test_crashing_consumers_never_lose_or_double_settle_a_message():
     assert all(d.attempts == 4 for d in q.dead_letters(limit=total))
     m = q.metrics()
     assert (sum(m.ready.values()), m.in_flight, m.dead_lettered_total) == (0, 0, len(dead))
+    q.check_invariants()
+
+
+def test_changing_settings_while_everything_runs_never_loses_or_double_settles_a_message():
+    # The crash test above, while one thread keeps changing the lease length, the retry limit and both
+    # size limits, and another reads metrics and dead letters and checks the bookkeeping throughout.
+    q = Queue("jobs", QueueConfig(visibility_timeout=0.05, max_redeliveries=3))
+    total = 1000
+    acked, ids = [], []
+    lock = threading.Lock()
+    done = threading.Event()
+
+    def produce(p):
+        for i in range(total // 4):
+            while not done.is_set():
+                try:
+                    message_id = q.enqueue(f"{p}-{i}", random.choice(list(Priority)))
+                except QueueFull:  # a lowered limit; consumers make room
+                    time.sleep(0.001)
+                    continue
+                with lock:
+                    ids.append(message_id)
+                break
+
+    def consume(seed):
+        rng = random.Random(seed)
+        while not done.is_set():
+            d = q.dequeue(wait_seconds=0.05)
+            if d is None:
+                continue
+            roll = rng.random()
+            if roll < 0.2:
+                continue  # crash: never ack; the lease will run out
+            try:
+                if roll < 0.3:
+                    q.nack(d.message_id, d.receipt)
+                else:
+                    q.ack(d.message_id, d.receipt)
+                    with lock:
+                        acked.append(d.message_id)
+            except LeaseExpired:
+                pass  # we were too slow; the message is someone else's now
+
+    def reconfigure():
+        rng = random.Random(1)
+        while not done.is_set():
+            q.configure(
+                visibility_timeout=rng.choice([0.02, 0.05, 0.1]),
+                max_redeliveries=rng.choice([1, 2, 3]),
+                max_messages=rng.choice([20, 100, 10**6]),
+                max_bytes=rng.choice([60, 300, 10**9]),  # payloads are 3 to 5 bytes
+            )
+            time.sleep(0.005)
+
+    def watch():
+        give_up = time.monotonic() + JOIN_LIMIT - 5
+        while time.monotonic() < give_up:
+            q.check_invariants()
+            q.dead_letters(limit=total)
+            m = q.metrics()
+            if sum(m.acked_total.values()) + m.dead_lettered_total == total:
+                break
+            time.sleep(0.01)
+        done.set()
+
+    run_all([lambda p=p: produce(p) for p in range(4)] + [lambda s=s: consume(s) for s in range(6)] + [reconfigure, watch])
+    dead = {d.message_id for d in q.dead_letters(limit=total)}
+    assert len(ids) == total, "a producer gave up"
+    assert len(acked) == len(set(acked)), "a message was acked twice"
+    assert not dead & set(acked), "a message was both acked and dead-lettered"
+    assert dead | set(acked) == set(ids), "a message was lost"
+    m = q.metrics()
+    assert (sum(m.ready.values()), m.in_flight, m.stored_bytes, m.dead_lettered_total) == (0, 0, 0, len(dead))
     q.check_invariants()
 
 

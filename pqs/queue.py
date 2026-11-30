@@ -223,7 +223,8 @@ class Queue:
             raise InvalidArgument("limit must be a positive integer")
         with self._lock:
             self._housekeep(self._clock())
-            return list(itertools.islice(self._dead.values(), limit))
+            # islice refuses a stop above sys.maxsize, and more than every dead letter means all of them.
+            return list(itertools.islice(self._dead.values(), min(limit, len(self._dead))))
 
     def metrics(self) -> QueueMetrics:
         """A consistent snapshot. Counts come from counters kept on every change, not from scanning."""

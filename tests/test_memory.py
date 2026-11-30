@@ -14,7 +14,7 @@ def test_entries_of_messages_that_expired_while_waiting_are_removed(make_queue, 
     q.enqueue("keep", "LOW")
     clock.advance(2)
     q.metrics()  # applies the expiries, then compacts
-    assert len(q._ready[Priority.LOW]) < 1100
+    assert len(q._ready[Priority.LOW]) == 1  # all 3000 expire in one housekeeping pass; the rebuild keeps only "keep"
     assert q.dequeue().payload == "keep"
 
 
@@ -27,7 +27,7 @@ def test_lease_entries_of_acked_messages_are_removed(make_queue):
     for i in range(3000):
         q.enqueue(str(i))
         q.ack(q.dequeue().message_id)
-    assert len(q._leases) < 1100
+    assert len(q._leases) <= 1027  # a call starts with at most 2 x 1 in flight + 1024 (_COMPACT_MIN), then dequeue adds 1
 
 
 def test_ttl_entries_of_acked_messages_are_removed(make_queue):
@@ -35,4 +35,4 @@ def test_ttl_entries_of_acked_messages_are_removed(make_queue):
     for i in range(3000):
         q.enqueue(str(i), ttl_seconds=3600)
         q.ack(q.dequeue().message_id)
-    assert len(q._expiry) < 1100
+    assert len(q._expiry) <= 1025  # enqueue starts with at most 2 x 0 stored + 1024 (_COMPACT_MIN), then adds 1

@@ -14,6 +14,15 @@ import pytest
 from pqs import Priority, Queue, QueueConfig, QueueError
 from tests.conftest import FakeClock
 
+# Settings the runs change mid-run, and the values they pick from. max_dead_letters stays high so no
+# dead letter is dropped; max_payload_bytes never matters for these 2 to 4 byte payloads.
+SETTINGS = [
+    ("visibility_timeout", [1.0, 5.0, 10.0]),
+    ("max_redeliveries", [0, 1, 3]),
+    ("max_messages", [3, 10, 10**6]),
+    ("max_bytes", [10, 30, 10**9]),
+]
+
 
 class Model:
     def __init__(self, visibility_timeout, max_redeliveries, max_messages, max_bytes):
@@ -107,6 +116,14 @@ class Model:
             return None
         return self.fail(m, now, "nack")
 
+    def configure(self, now, name, value):
+        # The queue's rule: new settings apply to the next dequeue or failure; current leases keep their deadlines.
+        self.settle(now)  # failures already due are judged under the old settings
+        if name == "visibility_timeout":
+            self.vt = value
+        else:
+            setattr(self, name, value)  # max_redeliveries, max_messages or max_bytes
+
     def ready_counts(self):
         counts = {p.name: 0 for p in Priority}
         for m in self.msgs.values():
@@ -173,6 +190,12 @@ def test_queue_matches_the_model(seed):
             fn = q.ack if kind == "ack" else q.nack
             got = call(fn, message_id, receipt)
             assert got == model.settle_call(kind, message_id, receipt, clock.now), where
+        elif op < 0.82:
+            name, values = rng.choice(SETTINGS)
+            value = rng.choice(values)
+            clock.advance(rng.choice([0.0, 0.5, vt]))  # so leases can run out just before the change
+            q.configure(**{name: value})
+            model.configure(clock.now, name, value)
         else:
             clock.advance(rng.choice([0.5, 1.0, vt, rng.uniform(0, 2 * vt)]))
 

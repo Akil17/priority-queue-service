@@ -171,6 +171,7 @@ def test_dead_letters_limit(make_queue):
         q.enqueue(str(i))
         q.nack(q.dequeue().message_id)
     assert len(q.dead_letters(limit=3)) == 3
+    assert len(q.dead_letters(limit=10**30)) == 5  # more than itertools.islice accepts
     with pytest.raises(InvalidArgument):
         q.dead_letters(limit=0)
 
