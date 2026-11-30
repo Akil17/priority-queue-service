@@ -34,7 +34,7 @@ class QueueService:
     # ----- admin -----
 
     def create_queue(self, name: str, /, **settings: object) -> QueueConfig:
-        """Create a queue. settings: visibility_timeout, max_redeliveries, max_payload_bytes, max_dead_letters, max_messages.
+        """Create a queue. settings: visibility_timeout, max_redeliveries, max_payload_bytes, max_dead_letters, max_messages, max_bytes.
 
         Raises TooManyQueues at MAX_QUEUES queues (a name that already exists still gives QueueAlreadyExists).
         """

@@ -127,6 +127,7 @@ class Handler(BaseHTTPRequestHandler):
         except _HttpError as exc:
             self._send_json(exc.status, {"error": exc.status.phrase, "message": str(exc)})
         except RecursionError:  # e.g. a list nested so deep that building an error message ran out of stack
+            self.log_error("request nested too deeply: %s %s", method, self.path)
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Bad Request", "message": "request is nested too deeply"})
         except QueueError as exc:
             status = next(s for cls, s in _STATUS if isinstance(exc, cls))

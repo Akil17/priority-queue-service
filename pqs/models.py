@@ -125,7 +125,7 @@ class PayloadTooLarge(InvalidArgument):
 
 
 class QueueFull(QueueError):
-    """The queue holds max_messages (ready + in flight); a slot frees when one is acked, expires or is dead-lettered."""
+    """The queue holds max_messages (ready + in flight) or max_bytes of payload; room frees when a message is acked, expires or is dead-lettered."""
 
 
 class TooManyQueues(QueueError):

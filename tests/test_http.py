@@ -442,6 +442,17 @@ def test_deeply_nested_bodies_get_400_not_500(shared_api, capfd, raw):
     assert "Traceback" not in err and "unhandled error" not in err
 
 
+def test_a_request_that_runs_out_of_stack_is_answered_400_and_logged_without_a_traceback(shared_api, capfd, monkeypatch):
+    def too_deep():  # what a very deep body can cause; how deep it must be to do so depends on the Python version
+        raise RecursionError
+
+    monkeypatch.setattr(shared_api.service, "list_queues", too_deep)
+    status, body = shared_api("GET", "/queues")
+    assert (status, body["message"]) == (400, "request is nested too deeply")
+    err = capfd.readouterr().err
+    assert "request nested too deeply: GET /queues" in err and "Traceback" not in err
+
+
 @pytest.mark.parametrize("limit, status", [("9" * 18, 200), ("9" * 19, 400), ("9223372036854775808", 400), ("0", 400)])
 def test_dead_letter_limit_is_bounded_before_it_is_converted(api, limit, status):
     api("POST", "/queues", {"name": "jobs"})
