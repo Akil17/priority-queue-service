@@ -4,7 +4,8 @@ import math
 
 import pytest
 
-from pqs import InvalidArgument, LeaseExpired, MessageNotFound, PayloadTooLarge, QueueFull, StaleReceipt
+from pqs import InvalidArgument, LeaseExpired, MessageNotFound, PayloadTooLarge, QueueConfig, QueueFull, StaleReceipt
+from pqs.models import MAX_PAYLOAD_BYTES
 
 # ----- visibility timeout -----
 
@@ -250,11 +251,12 @@ def test_settling_a_message_frees_one_slot(make_queue, how):
         q.enqueue("d")
 
 
+@pytest.mark.parametrize("limit", [{"max_messages": 1}, {"max_bytes": 3}], ids=["messages", "bytes"])
 @pytest.mark.parametrize("how", ["ttl", "timeout"])
-def test_a_message_that_just_expired_or_was_dead_lettered_frees_its_slot(make_queue, clock, how):
-    # enqueue applies due changes before it checks the limit. No other call runs between the clock
+def test_a_message_that_just_expired_or_was_dead_lettered_frees_its_slot(make_queue, clock, how, limit):
+    # enqueue applies due changes before it checks the limits. No other call runs between the clock
     # moving and this enqueue, so checking first would count a message that is already gone.
-    q = make_queue(visibility_timeout=5, max_redeliveries=0, max_messages=1)
+    q = make_queue(visibility_timeout=5, max_redeliveries=0, **limit)  # either limit holds just "old"
     q.enqueue("old", ttl_seconds=5 if how == "ttl" else None)
     if how == "timeout":
         q.dequeue()  # never acked; with no redeliveries left it is dead-lettered at its deadline
@@ -283,12 +285,83 @@ def test_lowering_the_limit_keeps_stored_messages_and_refuses_new_ones(make_queu
     assert [q.dequeue().payload, q.dequeue().payload] == ["c", "d"]
 
 
+@pytest.mark.parametrize("name", ["max_messages", "max_bytes"])
 @pytest.mark.parametrize("value", [0, -1, 2.5, True, None])
-def test_bad_size_limits_are_rejected_and_the_old_one_kept(make_queue, value):
-    q = make_queue(max_messages=5)
+def test_bad_size_limits_are_rejected_and_the_old_one_kept(make_queue, name, value):
+    q = make_queue(**{name: 5})
     with pytest.raises(InvalidArgument):
-        q.configure(max_messages=value)
-    assert q.config.max_messages == 5
+        q.configure(**{name: value})
+    assert getattr(q.config, name) == 5
+
+
+# ----- byte limit: payload bytes of ready + in-flight messages -----
+
+
+def test_enqueue_that_would_pass_the_byte_limit_is_refused_and_counted(make_queue):
+    q = make_queue(max_bytes=10)
+    q.enqueue("123456")
+    with pytest.raises(QueueFull, match="bytes"):
+        q.enqueue("12345")  # one byte over
+    q.enqueue(b"1234")  # exactly fits
+    with pytest.raises(QueueFull, match="bytes"):
+        q.enqueue("x")
+    m = q.metrics()
+    assert (m.stored_bytes, sum(m.ready.values()), m.rejected_total) == (10, 2, 2)
+
+
+def test_in_flight_messages_count_toward_the_byte_limit(make_queue):
+    q = make_queue(max_bytes=10)
+    q.enqueue("1234567890")
+    q.dequeue()
+    assert q.metrics().stored_bytes == 10
+    with pytest.raises(QueueFull):
+        q.enqueue("x")
+
+
+@pytest.mark.parametrize(
+    "how, outcome",  # outcome: (acked, expired, dead-lettered)
+    [("ack", (1, 0, 0)), ("ttl", (0, 1, 0)), ("expired-in-flight", (0, 1, 0)), ("dead-letter", (0, 0, 1))],
+)
+def test_bytes_are_given_back_when_a_message_leaves(make_queue, clock, how, outcome):
+    q = make_queue(visibility_timeout=5, max_redeliveries=0, max_bytes=10)
+    q.enqueue("1234567890", ttl_seconds=3 if how in ("ttl", "expired-in-flight") else None)
+    if how != "ttl":
+        d = q.dequeue()
+    if how == "ack":
+        q.ack(d.message_id)
+    else:
+        clock.advance(5)  # TTL passes while ready, or the lease runs out (past the TTL: expired; else dead-lettered)
+    m = q.metrics()
+    assert (m.acked_total["MEDIUM"], m.expired_total, m.dead_lettered_total) == outcome
+    assert m.stored_bytes == 0
+    q.enqueue("abcdefghij")  # the whole budget is free again
+
+
+def test_lowering_the_byte_limit_keeps_stored_messages_and_refuses_new_ones(make_queue):
+    q = make_queue(max_bytes=100)
+    for payload in ["aaaa", "bbbb", "cccc"]:
+        q.enqueue(payload)
+    a = q.dequeue()
+    q.configure(max_bytes=5)
+    m = q.metrics()
+    assert (m.stored_bytes, m.ready["MEDIUM"], m.in_flight) == (12, 2, 1)  # nothing was dropped
+    with pytest.raises(QueueFull):
+        q.enqueue("x")
+    q.ack(a.message_id)
+    q.ack(q.dequeue().message_id)  # 4 bytes left
+    q.enqueue("x")  # 5: exactly the new limit
+    with pytest.raises(QueueFull):
+        q.enqueue("y")
+
+
+def test_max_payload_bytes_has_a_ceiling(make_queue):
+    assert QueueConfig().max_payload_bytes == MAX_PAYLOAD_BYTES
+    with pytest.raises(InvalidArgument, match="at most"):
+        QueueConfig(max_payload_bytes=MAX_PAYLOAD_BYTES + 1)
+    q = make_queue(max_payload_bytes=MAX_PAYLOAD_BYTES)
+    with pytest.raises(InvalidArgument):
+        q.configure(max_payload_bytes=MAX_PAYLOAD_BYTES + 1)
+    assert q.config.max_payload_bytes == MAX_PAYLOAD_BYTES
 
 
 # ----- settings -----

@@ -100,6 +100,7 @@ def test_prometheus_label_values_are_escaped():
         queue='we"ird\\name',
         ready={},
         in_flight=0,
+        stored_bytes=0,
         dead_letters=0,
         oldest_ready_age_seconds=0.0,
         enqueued_total={},
@@ -127,6 +128,18 @@ def test_refused_enqueues_are_counted(make_queue):
     text = render_prometheus([m])
     assert "# TYPE pq_enqueue_rejected_total counter" in text
     assert 'pq_enqueue_rejected_total{queue="test"} 3' in text
+
+
+def test_stored_bytes_counts_ready_and_in_flight_payloads(make_queue):
+    q = make_queue()
+    q.enqueue("abc")
+    q.enqueue("é")  # 2 bytes in UTF-8
+    q.dequeue()  # in flight still counts
+    m = q.metrics()
+    assert m.stored_bytes == 5
+    text = render_prometheus([m])
+    assert "# TYPE pq_stored_bytes gauge" in text
+    assert 'pq_stored_bytes{queue="test"} 5' in text
 
 
 # ----- wait time: enqueue to first delivery -----

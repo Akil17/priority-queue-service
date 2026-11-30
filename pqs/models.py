@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 
 QUEUE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
 MAX_WAIT_SECONDS = 20.0  # longest a dequeue may block (long poll), like SQS
+MAX_PAYLOAD_BYTES = 256 * 1024  # highest max_payload_bytes a queue may set; the HTTP request-size cap is sized for it
 
 
 class Priority(enum.IntEnum):
@@ -42,19 +43,22 @@ class State(enum.Enum):
 class QueueConfig:
     visibility_timeout: float = 30.0  # seconds a dequeued message stays hidden
     max_redeliveries: int = 5  # returns to the line after a failure; one more failure -> dead-letter
-    max_payload_bytes: int = 256 * 1024
+    max_payload_bytes: int = MAX_PAYLOAD_BYTES  # at most MAX_PAYLOAD_BYTES
     max_dead_letters: int = 10_000  # oldest dead letter is dropped (and counted) past this
     max_messages: int = 1_000_000  # ready + in flight; enqueue is refused (QueueFull) at this many
+    max_bytes: int = 1024**3  # payload bytes of ready + in flight; enqueue is refused (QueueFull) past this
 
     def __post_init__(self) -> None:
         if not _is_positive_number(self.visibility_timeout):
             raise InvalidArgument("visibility_timeout must be a positive number of seconds")
-        for name in ("max_redeliveries", "max_payload_bytes", "max_dead_letters", "max_messages"):
+        for name in ("max_redeliveries", "max_payload_bytes", "max_dead_letters", "max_messages", "max_bytes"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
                 raise InvalidArgument(f"{name} must be a non-negative integer")
-        if self.max_payload_bytes == 0 or self.max_dead_letters == 0 or self.max_messages == 0:
-            raise InvalidArgument("max_payload_bytes, max_dead_letters and max_messages must be at least 1")
+        if self.max_payload_bytes == 0 or self.max_dead_letters == 0 or self.max_messages == 0 or self.max_bytes == 0:
+            raise InvalidArgument("max_payload_bytes, max_dead_letters, max_messages and max_bytes must be at least 1")
+        if self.max_payload_bytes > MAX_PAYLOAD_BYTES:
+            raise InvalidArgument(f"max_payload_bytes must be at most {MAX_PAYLOAD_BYTES}")
 
 
 @dataclass(frozen=True)
@@ -92,6 +96,7 @@ class QueueMetrics:
     queue: str
     ready: dict[str, int]  # by priority name
     in_flight: int
+    stored_bytes: int  # payload bytes of ready and in-flight messages; dead letters are not counted
     dead_letters: int  # currently held in the dead-letter store
     oldest_ready_age_seconds: float  # 0.0 when nothing is ready
     enqueued_total: dict[str, int]

@@ -53,6 +53,7 @@ _COMPACT_MIN = 1024
 class _Message:
     id: str
     payload: bytes | str
+    size: int  # payload bytes (UTF-8 for text), counted in Queue._bytes
     priority: Priority
     seq: int  # arrival number; orders messages inside a priority (FIFO)
     enqueued_at: float
@@ -87,6 +88,7 @@ class Queue:
         self._leases: list[tuple[float, int, int, str]] = []
         self._expiry: list[tuple[float, int, str]] = []  # (expires_at, seq, id), TTL messages only
         self._in_flight = 0
+        self._bytes = 0  # sum of size over _messages; dead letters are not counted
         self._dead: collections.OrderedDict[str, DeadLetter] = collections.OrderedDict()
 
         self._enqueued_total = [0] * len(Priority)
@@ -140,11 +142,15 @@ class Queue:
             if len(self._messages) >= self._config.max_messages:
                 self._rejected_total += 1
                 raise QueueFull(f"queue is full: it holds {len(self._messages)} messages; this queue allows {self._config.max_messages}")
+            if self._bytes + size > self._config.max_bytes:
+                self._rejected_total += 1
+                raise QueueFull(f"queue is full: it holds {self._bytes} payload bytes and this message adds {size}; this queue allows {self._config.max_bytes} bytes")
             now = self._clock()  # read again: housekeeping can be slow, and the new message's times start after it
             self._seq += 1
             expires_at = None if ttl_seconds is None else now + ttl_seconds
-            msg = _Message(message_id, payload, priority, self._seq, now, expires_at)
+            msg = _Message(message_id, payload, size, priority, self._seq, now, expires_at)
             self._messages[message_id] = msg
+            self._bytes += size
             self._push_ready(msg)
             if expires_at is not None:
                 heapq.heappush(self._expiry, (expires_at, msg.seq, message_id))
@@ -194,7 +200,7 @@ class Queue:
             now = self._clock()
             self._housekeep(now)
             msg = self._held(message_id, receipt)
-            del self._messages[message_id]
+            self._remove(msg)
             self._in_flight -= 1
             self._acked_total[msg.priority] += 1
             self._ack_rate.add(now)
@@ -233,6 +239,7 @@ class Queue:
                 queue=self.name,
                 ready={p.name: self._ready_count[p] for p in Priority},
                 in_flight=self._in_flight,
+                stored_bytes=self._bytes,
                 dead_letters=len(self._dead),
                 oldest_ready_age_seconds=0.0 if oldest is None else max(0.0, now - oldest),
                 enqueued_total={p.name: self._enqueued_total[p] for p in Priority},
@@ -269,6 +276,7 @@ class Queue:
             leases = {(mid, delivery) for _, _, delivery, mid in self._leases}
             for m in in_flight:
                 assert (m.id, m.deliveries) in leases, f"in-flight message {m.id} has no lease entry"
+            assert self._bytes == sum(m.size for m in self._messages.values()), "byte count is off"
             settled = sum(self._acked_total) + self._dead_lettered_total + self._expired_total
             assert sum(self._enqueued_total) == sum(ready) + len(in_flight) + settled, "a message was lost or doubled"
 
@@ -286,7 +294,7 @@ class Queue:
             _, _, message_id = heapq.heappop(self._expiry)
             msg = self._messages.get(message_id)
             if msg is not None and msg.state is State.READY:
-                del self._messages[message_id]
+                self._remove(msg)
                 self._ready_count[msg.priority] -= 1
                 self._stale[msg.priority] += 1
                 self._expired_total += 1
@@ -298,11 +306,11 @@ class Queue:
         self._in_flight -= 1
         msg.receipt = None
         if msg.expires_at is not None and msg.expires_at <= at:
-            del self._messages[msg.id]
+            self._remove(msg)
             self._expired_total += 1
             return "expired"
         if msg.redeliveries >= self._config.max_redeliveries:
-            del self._messages[msg.id]
+            self._remove(msg)
             msg.state = State.DEAD
             self._dead[msg.id] = DeadLetter(msg.id, msg.payload, msg.priority, msg.deliveries, reason)
             self._dead_lettered_total += 1
@@ -342,6 +350,11 @@ class Queue:
         if receipt is not None and receipt != msg.receipt:
             raise StaleReceipt(f"receipt is from an earlier delivery of message {message_id}")
         return msg
+
+    def _remove(self, msg: _Message) -> None:
+        """Delete a stored message and give back its bytes. Every removal goes through here, so the count can't drift."""
+        del self._messages[msg.id]
+        self._bytes -= msg.size
 
     def _push_ready(self, msg: _Message) -> None:
         msg.state = State.READY
