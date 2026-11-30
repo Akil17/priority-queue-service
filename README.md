@@ -298,7 +298,7 @@ For rates, a day is about 100,000 seconds. So 1 million messages a day is only a
 - That is localhost. A real region adds network time, which I have not measured.
 - A durable version adds a group-commit flush (a few ms) and one replication round trip within the region (about 1 ms, an estimate).
 - Long-poll time is waiting, not latency, so it is left out.
-- The listen backlog matters. With Python's default of 5 waiting connections, and clients that open a new connection for every call, about 1% of calls took 30 ms or more and a few took up to 2 s, all in connection setup. The server now uses 128, which removed that tail in 10 of 10 runs.
+- The listen backlog matters. With Python's default of 5 waiting connections, and clients that open a new connection for every call, about 1% of calls took 30 ms or more and a few took up to 2 s, all in connection setup. In the measurement that found this, a backlog of 128 removed the tail in 10 of 10 runs. The server now uses 128, and one run of the same kind of load on the final code had a slowest call of 9 ms.
 - The stdlib HTTP server is still the weak spot. A production server would use an async or compiled HTTP or gRPC stack.
 
 **Known limits of this version.**
