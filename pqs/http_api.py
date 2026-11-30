@@ -148,6 +148,8 @@ class Handler(BaseHTTPRequestHandler):
         # drops that line and all after it, maybe a Content-Length; the body would then be read as a new request.
         if self.headers.defects:
             self._refuse_body(HTTPStatus.BAD_REQUEST, "a header line is malformed")
+        if any("\n" in value for _, value in self.headers.items()):  # a folded header (a continuation line); RFC 7230 3.2.4 lets us refuse it
+            self._refuse_body(HTTPStatus.BAD_REQUEST, "header folding is not supported")
         if "Transfer-Encoding" in self.headers:  # we only understand a plain Content-Length body
             self._refuse_body(HTTPStatus.LENGTH_REQUIRED, "send a Content-Length; Transfer-Encoding is not supported")
         lengths = self.headers.get_all("Content-Length", [])

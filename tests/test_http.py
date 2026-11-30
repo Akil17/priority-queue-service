@@ -538,6 +538,29 @@ def test_a_header_line_that_does_not_parse_is_refused_on_a_get_too(api):
     assert closed
 
 
+# A folded header (a line that starts with a space or tab) is part of the line above it, so a Content-Length written
+# that way is not seen as a header and its body would be read as a new request. RFC 7230 section 3.2.4 lets a server refuse it.
+NEXT_REQUEST = b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"  # as a body, a complete request of its own
+
+
+@pytest.mark.parametrize(
+    "method, path, headers",
+    [
+        ("POST", "/queues/jobs/dequeue", b"Host: x\r\n Content-Length: 5\r\n"),
+        ("POST", "/queues/jobs/dequeue", b"Host: x\r\n\tContent-Length: 5\r\n"),
+        ("POST", "/queues/jobs/dequeue", b"Host: x\r\nAccept: a,\r\n b\r\nContent-Length: 5\r\n"),
+        ("GET", "/healthz", b"Host: x\r\nAccept: a,\r\n b\r\n"),
+        ("PATCH", "/queues/jobs", b"Host: x\r\nAccept: a,\r\n b\r\nContent-Length: 5\r\n"),
+    ],
+    ids=["fold into Host", "tab fold", "fold on a harmless header", "GET", "PATCH"],
+)
+def test_a_folded_header_is_refused_and_nothing_is_smuggled(api, method, path, headers):
+    request = method.encode() + b" " + path.encode() + b" HTTP/1.1\r\n" + headers + b"\r\n" + NEXT_REQUEST
+    reply, closed = raw_exchange(api.port, request)
+    assert reply.count(b"HTTP/1.1 ") == 1 and reply.startswith(b"HTTP/1.1 400")
+    assert closed
+
+
 def test_a_request_with_ordinary_headers_is_unaffected(api):
     request = b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\nAccept: */*\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
     reply, closed = raw_exchange(api.port, request, wait=0.5)
