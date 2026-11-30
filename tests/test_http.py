@@ -12,6 +12,7 @@ import pytest
 
 from pqs import QueueService, http_api, service as service_module
 from pqs.http_api import MAX_BODY_BYTES, make_server
+from pqs.models import MAX_PAYLOAD_BYTES
 from tests.conftest import FakeClock
 
 
@@ -361,9 +362,28 @@ NUMERIC_FIELDS = (
         ("GET", "/queues/jobs/dead-letters", "limit"),
     ]
 )
-# Not errors: a plain-integer setting may be any size of integer (a huge limit just never bites),
-# and a null ttl_seconds means "never expires".
-ACCEPTED = {(f, "huge int") for f in INT_SETTINGS} | {("ttl_seconds", "null")}
+# Not errors: a plain-integer setting may be any size of integer (a huge limit just never bites), except
+# max_payload_bytes, which has a ceiling (MAX_PAYLOAD_BYTES) so a huge one is a 400; and a null ttl_seconds means "never expires".
+ACCEPTED = {(f, "huge int") for f in INT_SETTINGS if f != "max_payload_bytes"} | {("ttl_seconds", "null")}
+
+
+def test_max_payload_bytes_cannot_be_set_above_the_ceiling(api):
+    assert api("POST", "/queues", {"name": "at-ceiling", "max_payload_bytes": MAX_PAYLOAD_BYTES})[0] == 201
+    status, err = api("POST", "/queues", {"name": "over", "max_payload_bytes": MAX_PAYLOAD_BYTES + 1})
+    assert (status, err["error"]) == (400, "InvalidArgument")
+    assert api("GET", "/queues") == (200, {"queues": ["at-ceiling"]})  # the refused queue was not created
+    status, err = api("PATCH", "/queues/at-ceiling", {"max_payload_bytes": MAX_PAYLOAD_BYTES + 1})
+    assert (status, err["error"]) == (400, "InvalidArgument")
+    assert api("GET", "/queues/at-ceiling/metrics")[1]["config"]["max_payload_bytes"] == MAX_PAYLOAD_BYTES
+
+
+def test_settings_and_metrics_json_include_the_byte_budget(api):
+    status, settings = api("POST", "/queues", {"name": "jobs", "max_bytes": 1000})
+    assert (status, settings["max_bytes"]) == (201, 1000)
+    assert api("PATCH", "/queues/jobs", {"max_bytes": 2000})[1]["max_bytes"] == 2000
+    api("POST", "/queues/jobs/messages", {"payload": "héllo"})  # 6 bytes in UTF-8
+    status, m = api("GET", "/queues/jobs/metrics")
+    assert (status, m["stored_bytes"], m["config"]["max_bytes"]) == (200, 6, 2000)
 
 
 @pytest.mark.parametrize("value_name", HOSTILE)
