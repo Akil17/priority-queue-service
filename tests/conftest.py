@@ -8,12 +8,20 @@ class FakeClock:
 
     def __init__(self, start: float = 1000.0) -> None:
         self.now = start
+        self._jump = 0.0  # time that passes right after the next reading
 
     def __call__(self) -> float:
-        return self.now
+        reading = self.now
+        self.now += self._jump
+        self._jump = 0.0
+        return reading
 
     def advance(self, seconds: float) -> None:
         self.now += seconds
+
+    def pass_after_next_reading(self, seconds: float) -> None:
+        """Make time move by `seconds` just after the next reading, as if the work that follows it were slow."""
+        self._jump = seconds
 
 
 @pytest.fixture

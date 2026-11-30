@@ -140,6 +140,7 @@ class Queue:
             if len(self._messages) >= self._config.max_messages:
                 self._rejected_total += 1
                 raise QueueFull(f"queue is full: it holds {len(self._messages)} messages; this queue allows {self._config.max_messages}")
+            now = self._clock()  # read again: housekeeping can be slow, and the new message's times start after it
             self._seq += 1
             expires_at = None if ttl_seconds is None else now + ttl_seconds
             msg = _Message(message_id, payload, priority, self._seq, now, expires_at)
@@ -169,6 +170,7 @@ class Queue:
                 now = self._clock()
                 # Leases that ran out go back in line first, so they compete on priority with everything else.
                 self._housekeep(now)
+                now = self._clock()  # read again: housekeeping can be slow, and a new lease or sleep starts after it
                 msg = self._pop_ready()
                 if msg is not None:
                     return self._lease(msg, now, receipt)

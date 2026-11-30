@@ -398,3 +398,28 @@ def test_configure_judges_failures_already_due_under_the_old_settings(make_queue
     q.configure(max_redeliveries=3)
     m = q.metrics()
     assert (m.dead_lettered_total, sum(m.ready.values())) == (1, 0)
+
+
+# ----- found in review: new times start after housekeeping, which can be slow -----
+
+
+def test_a_lease_is_timed_from_after_housekeeping(make_queue, clock):
+    # Putting a burst of timed-out leases back in line once took over 100 ms, longer than a short
+    # lease. Here dequeue's housekeeping takes 5 s: the 10 s lease must run from 1005, not 1000.
+    q = make_queue(visibility_timeout=10)
+    q.enqueue("job")  # at 1000
+    clock.pass_after_next_reading(5)
+    d = q.dequeue()
+    clock.advance(7)  # 1012: past 1000 + 10, before 1005 + 10
+    q.ack(d.message_id, d.receipt)
+    assert q.metrics().wait_seconds["MEDIUM"].sum == 5  # the wait also ends after housekeeping
+
+
+def test_a_ttl_is_timed_from_after_housekeeping(make_queue, clock):
+    q = make_queue()
+    clock.pass_after_next_reading(5)
+    q.enqueue("job", ttl_seconds=10)  # read at 1000, stored at 1005
+    clock.advance(7)  # 1012: past 1000 + 10, before 1005 + 10
+    m = q.metrics()
+    assert (m.ready["MEDIUM"], m.expired_total, m.oldest_ready_age_seconds) == (1, 0, 7)  # still there, enqueued at 1005
+    assert q.dequeue().payload == "job"
