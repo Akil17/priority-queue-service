@@ -465,6 +465,36 @@ def test_a_content_length_with_leading_zeros_is_still_read(api):
     assert reply.startswith(b"HTTP/1.1 204")
 
 
+# A header line the stdlib parser cannot read (a space before the colon, no colon) ends the header block there:
+# that line and every header after it are dropped, so a Content-Length among them is lost and the body would be read as a new request.
+SMUGGLED = b"{}   GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"  # 5 bytes of body, then a second request
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [b"Content-Length : 5\r\n", b"Content-Length: 5\r\nX-Bad : 1\r\nX-Next: 2\r\n", b"Content-Length: 5\r\nX\t: 1\r\n", b"Content-Length: 5\r\nno colon here\r\n"],
+    ids=["bad Content-Length alone", "good Content-Length, then a bad one", "tab before the colon", "no colon"],
+)
+def test_a_header_line_that_does_not_parse_is_refused_and_nothing_is_smuggled(api, headers):
+    request = b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\n" + headers + b"\r\n" + SMUGGLED
+    reply, closed = raw_exchange(api.port, request)
+    assert reply.count(b"HTTP/1.1 ") == 1 and reply.startswith(b"HTTP/1.1 400")
+    assert closed
+
+
+def test_a_header_line_that_does_not_parse_is_refused_on_a_get_too(api):
+    reply, closed = raw_exchange(api.port, b"GET /healthz HTTP/1.1\r\nHost: x\r\nX-Bad : 1\r\n\r\nGET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert reply.count(b"HTTP/1.1 ") == 1 and reply.startswith(b"HTTP/1.1 400")
+    assert closed
+
+
+def test_a_request_with_ordinary_headers_is_unaffected(api):
+    request = b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\nAccept: */*\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+    reply, closed = raw_exchange(api.port, request, wait=0.5)
+    assert reply.startswith(b"HTTP/1.1 404")  # no queue named jobs here: a normal answer, and the connection stays open
+    assert not closed
+
+
 # ----- a refused body still gets its answer -----
 
 

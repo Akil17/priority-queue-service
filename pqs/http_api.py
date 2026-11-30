@@ -143,6 +143,10 @@ class Handler(BaseHTTPRequestHandler):
         raise _HttpError(status, message)
 
     def _read_body(self) -> dict:
+        # The stdlib stops reading headers at a line it can't parse (a space before the colon, no colon) and
+        # drops that line and all after it, maybe a Content-Length; the body would then be read as a new request.
+        if self.headers.defects:
+            self._refuse_body(HTTPStatus.BAD_REQUEST, "a header line is malformed")
         if "Transfer-Encoding" in self.headers:  # we only understand a plain Content-Length body
             self._refuse_body(HTTPStatus.LENGTH_REQUIRED, "send a Content-Length; Transfer-Encoding is not supported")
         lengths = self.headers.get_all("Content-Length", [])
