@@ -69,6 +69,8 @@ _METRICS = [
     ("pq_enqueued_total", "counter", "Messages enqueued. Throughput: rate(pq_enqueued_total[1m])."),
     ("pq_enqueue_rejected_total", "counter", "Enqueues refused because the queue was full."),
     ("pq_acked_total", "counter", "Messages acknowledged. Throughput: rate(pq_acked_total[1m])."),
+    ("pq_enqueue_rate_per_second", "gauge", "Messages enqueued per second, averaged over the last 60 seconds. Inside Prometheus, rate(pq_enqueued_total[1m]) is more accurate."),
+    ("pq_ack_rate_per_second", "gauge", "Messages acknowledged per second, averaged over the last 60 seconds. Inside Prometheus, rate(pq_acked_total[1m]) is more accurate."),
     ("pq_redelivered_total", "counter", "Messages returned to the line after a failure, by reason."),
     ("pq_dead_lettered_total", "counter", "Messages moved to the dead-letter store."),
     ("pq_dead_letters_dropped_total", "counter", "Dead letters dropped because the store was full."),
@@ -93,6 +95,8 @@ def render_prometheus(snapshots: Iterable[QueueMetrics]) -> str:
         samples["pq_enqueue_rejected_total"].append(f'{{queue="{q}"}} {m.rejected_total}')
         for priority, count in m.acked_total.items():
             samples["pq_acked_total"].append(f'{{queue="{q}",priority="{priority}"}} {count}')
+        samples["pq_enqueue_rate_per_second"].append(f'{{queue="{q}"}} {m.enqueue_rate_per_second}')
+        samples["pq_ack_rate_per_second"].append(f'{{queue="{q}"}} {m.ack_rate_per_second}')
         for reason, count in m.redelivered_total.items():
             samples["pq_redelivered_total"].append(f'{{queue="{q}",reason="{reason}"}} {count}')
         samples["pq_dead_lettered_total"].append(f'{{queue="{q}"}} {m.dead_lettered_total}')
