@@ -52,6 +52,8 @@ from .service import QueueService
 
 MAX_BODY_BYTES = 2 * 1024 * 1024  # a JSON-escaped 256 KiB payload fits with room to spare
 _LOG_ESCAPES = {c: f"\\x{c:02x}" for c in [*range(0x20), *range(0x7F, 0xA0)] if c != 0x0A}
+DRAIN_BYTES = 8 * 1024 * 1024  # most of a refused body we read and discard before closing
+DRAIN_SECONDS = 2.0  # longest we spend doing that
 POLL_SLICE = 0.25  # seconds; a long poll checks this often whether its client hung up
 
 _STATUS = [  # checked in order, so subclasses come before their parents
@@ -90,6 +92,7 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 60  # seconds a client may stay silent mid-request or between requests; long polls don't read the socket
     service: QueueService  # set by make_server
     quiet = True
+    drain_body = False  # set when a request is refused without reading its body
 
     def do_GET(self) -> None:
         self._dispatch("GET")
@@ -131,8 +134,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "InternalError", "message": "unexpected server error"})
 
     def _refuse_body(self, status: HTTPStatus, message: str) -> NoReturn:
-        """Answer without reading the body, then hang up."""
+        """Answer without reading the body, then hang up (see finish for why not at once)."""
         self.close_connection = True  # the unread body would otherwise be read as the next request
+        self.drain_body = True
         raise _HttpError(status, message)
 
     def _read_body(self) -> dict:
@@ -251,6 +255,35 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")  # tell the client we are hanging up
         self.end_headers()
         self.wfile.write(data)
+
+    def finish(self) -> None:
+        super().finish()  # sends the reply
+        if self.drain_body:
+            self._drain_body()
+
+    def _drain_body(self) -> None:
+        """After a refusal: stop sending, then read and throw away what the client is still sending.
+
+        Closing a socket that still holds unread data makes the OS reset the connection, and the
+        client can lose our reply (it sees a broken pipe instead of the 413). Both caps are needed,
+        or a client could keep this thread reading for ever. Past a cap we close anyway, so a client
+        that sends more than DRAIN_BYTES, or sends slowly, can still get a reset.
+        """
+        deadline = time.monotonic() + DRAIN_SECONDS
+        left = DRAIN_BYTES
+        try:
+            self.connection.shutdown(socket.SHUT_WR)  # the client reads our reply, then end-of-stream
+            while left > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.connection.settimeout(remaining)
+                chunk = self.connection.recv(min(65536, left))
+                if not chunk:  # the client has finished sending and closed
+                    break
+                left -= len(chunk)
+        except OSError:  # the wait ran out, or the client reset the connection
+            pass
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002 (stdlib signature)
         if not self.quiet:

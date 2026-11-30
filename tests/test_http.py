@@ -10,7 +10,7 @@ import urllib.request
 
 import pytest
 
-from pqs import QueueService
+from pqs import QueueService, http_api
 from pqs.http_api import MAX_BODY_BYTES, make_server
 from tests.conftest import FakeClock
 
@@ -446,3 +446,53 @@ def test_a_content_length_with_leading_zeros_is_still_read(api):
     request = b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\nContent-Length: 000000000000019\r\nConnection: close\r\n\r\n" + b'{"wait_seconds": 0}'
     reply, _ = raw_exchange(api.port, request)
     assert reply.startswith(b"HTTP/1.1 204")
+
+
+# ----- a refused body still gets its answer -----
+
+
+def test_a_body_over_the_limit_gets_its_413_even_when_the_client_sends_all_of_it(api):
+    body = b"x" * 6_300_000  # a client that starts sending before it reads must still see the 413
+    request = b"POST /queues/jobs/messages HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+    reply, closed = raw_exchange(api.port, request, wait=10)
+    assert reply.startswith(b"HTTP/1.1 413") and closed
+
+
+def test_a_big_chunked_body_still_gets_its_411(api):
+    chunk = b"%x\r\n%s\r\n" % (65536, b"x" * 65536)
+    request = b"POST /queues/jobs/messages HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" + chunk * 50 + b"0\r\n\r\n"
+    reply, closed = raw_exchange(api.port, request, wait=10)
+    assert reply.startswith(b"HTTP/1.1 411") and closed
+
+
+def _keep_sending_after_a_413(port, chunk, pause, give_up_after):
+    """Announce a too-big body, read the 413, then keep sending. Returns (seconds until a send failed or None, bytes sent)."""
+    sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+    sock.sendall(b"POST /queues/jobs/messages HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % (MAX_BODY_BYTES + 1))
+    assert sock.recv(4096).startswith(b"HTTP/1.1 413")
+    start = time.monotonic()
+    sent = 0
+    try:
+        while time.monotonic() - start < give_up_after:
+            sock.sendall(chunk)
+            sent += len(chunk)
+            time.sleep(pause)
+    except OSError:  # the server closed the connection (a broken pipe or a reset)
+        return time.monotonic() - start, sent
+    finally:
+        sock.close()
+    return None, sent
+
+
+def test_a_client_that_trickles_is_cut_off_at_the_time_cap(api, monkeypatch):
+    monkeypatch.setattr(http_api, "DRAIN_SECONDS", 0.4)
+    cut_off_after, sent = _keep_sending_after_a_413(api.port, b"x", pause=0.05, give_up_after=5)
+    assert cut_off_after is not None and cut_off_after < 2.0  # one byte every 50 ms never reaches the byte cap
+    assert sent > 1  # and for a while the server did read it
+
+
+def test_a_client_that_floods_is_cut_off_at_the_byte_cap(api, monkeypatch):
+    monkeypatch.setattr(http_api, "DRAIN_BYTES", 200_000)
+    monkeypatch.setattr(http_api, "DRAIN_SECONDS", 30)  # so only the byte cap can end it
+    cut_off_after, sent = _keep_sending_after_a_413(api.port, b"x" * 65536, pause=0, give_up_after=10)
+    assert cut_off_after is not None and cut_off_after < 5.0
