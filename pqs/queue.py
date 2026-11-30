@@ -414,7 +414,12 @@ def _check_payload(payload: object) -> tuple[bytes | str, int]:
 
 
 def _is_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an int too big to turn into a float is not a usable number either
+        return False
 
 
 def _is_positive(value: object) -> bool:

@@ -316,3 +316,77 @@ def test_a_dead_lettered_binary_message_shows_as_base64(api):
     status, body = api("GET", "/queues/jobs/dead-letters")
     assert status == 200
     assert [(x["message_id"], x["payload"], x["payload_encoding"]) for x in body["dead_letters"]] == [(mid, BINARY_B64, "base64")]
+
+
+# ----- hostile numbers and JSON: always a 4xx answer, never a 500 or a traceback in the log -----
+
+# Raw JSON text, because json.dumps cannot write 1e999 or a 5000-digit integer. The second item is
+# the same value as it would appear in a query string.
+HOSTILE = {
+    "huge int": ("1" + "0" * 1000, "1" + "0" * 1000),  # too big for a float
+    "5000 digits": ("9" * 5000, "9" * 5000),  # past Python's limit for turning digits into an int
+    "infinity": ("1e999", "1e999"),  # Python's JSON reads this as float("inf")
+    "NaN": ("NaN", "NaN"),
+    "negative": ("-1", "-1"),
+    "true": ("true", "true"),
+    "string": ('"abc"', "abc"),
+    "null": ("null", "null"),
+    "list": ("[[1]]", "%5B%5B1%5D%5D"),
+}
+INT_SETTINGS = ["max_redeliveries", "max_payload_bytes", "max_dead_letters", "max_messages"]
+# method, path, numeric field: every number a client can send, on every route that takes one.
+NUMERIC_FIELDS = (
+    [("POST", "/queues", f) for f in ["visibility_timeout", *INT_SETTINGS]]
+    + [("PATCH", "/queues/jobs", f) for f in ["visibility_timeout", *INT_SETTINGS]]
+    + [
+        ("POST", "/queues/jobs/messages", "ttl_seconds"),
+        ("POST", "/queues/jobs/dequeue", "wait_seconds"),
+        ("GET", "/queues/jobs/dead-letters", "limit"),
+    ]
+)
+# Not errors: a plain-integer setting may be any size of integer (a huge limit just never bites),
+# and a null ttl_seconds means "never expires".
+ACCEPTED = {(f, "huge int") for f in INT_SETTINGS} | {("ttl_seconds", "null")}
+
+
+@pytest.mark.parametrize("value_name", HOSTILE)
+@pytest.mark.parametrize("method, path, field", NUMERIC_FIELDS, ids=[f"{m} {p} {f}" for m, p, f in NUMERIC_FIELDS])
+def test_hostile_numbers_get_4xx_not_500(api, capfd, method, path, field, value_name):
+    json_text, query_text = HOSTILE[value_name]
+    api("POST", "/queues", {"name": "jobs"})
+    if field == "limit":
+        status, body = api(method, f"{path}?limit={query_text}")
+    else:
+        others = {"/queues": '"name": "new", ', "/queues/jobs/messages": '"payload": "x", '}.get(path, "")
+        status, body = api(method, path, raw=f'{{{others}"{field}": {json_text}}}'.encode())
+    if (field, value_name) in ACCEPTED:
+        assert status in (200, 201)
+        assert api("GET", "/queues/jobs/metrics")[0] == 200  # and what was stored is usable
+        assert api("GET", "/metrics")[0] == 200
+    else:
+        assert 400 <= status < 500 and set(body) == {"error", "message"}
+    err = capfd.readouterr().err  # the server logs a traceback on any 500
+    assert "Traceback" not in err and "unhandled error" not in err
+
+
+DEEP = "[" * 200_000 + "]" * 200_000  # about 400 KB, under the body limit
+NESTED_IN = '{"payload": "x", "%s": ' + "[" * 70_000 + "]" * 70_000 + "}"  # parses, but is too deep to print in an error message
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [DEEP, NESTED_IN % "priority", NESTED_IN % "payload_encoding", '{"payload": "x", "priority": ' + DEEP + "}"],
+    ids=["whole body", "priority 70k deep", "payload_encoding 70k deep", "priority 200k deep"],
+)
+def test_deeply_nested_bodies_get_400_not_500(api, capfd, raw):
+    api("POST", "/queues", {"name": "jobs"})
+    status, body = api("POST", "/queues/jobs/messages", raw=raw.encode())
+    assert 400 <= status < 500 and set(body) == {"error", "message"}
+    err = capfd.readouterr().err
+    assert "Traceback" not in err and "unhandled error" not in err
+
+
+@pytest.mark.parametrize("limit, status", [("9" * 18, 200), ("9" * 19, 400), ("9223372036854775808", 400), ("0", 400)])
+def test_dead_letter_limit_is_bounded_before_it_is_converted(api, limit, status):
+    api("POST", "/queues", {"name": "jobs"})
+    assert api("GET", f"/queues/jobs/dead-letters?limit={limit}")[0] == status

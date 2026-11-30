@@ -22,7 +22,6 @@ from __future__ import annotations
 import base64
 import dataclasses
 import json
-import math
 import re
 import select
 import socket
@@ -47,6 +46,7 @@ from .models import (
     QueueMetrics,
     QueueNotFound,
 )
+from .queue import _is_number
 from .service import QueueService
 
 MAX_BODY_BYTES = 2 * 1024 * 1024  # a JSON-escaped 256 KiB payload fits with room to spare
@@ -119,6 +119,8 @@ class Handler(BaseHTTPRequestHandler):
             raise _HttpError(HTTPStatus.NOT_FOUND, f"no route for {url.path}")
         except _HttpError as exc:
             self._send_json(exc.status, {"error": exc.status.phrase, "message": str(exc)})
+        except RecursionError:  # e.g. a list nested so deep that building an error message ran out of stack
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Bad Request", "message": "request is nested too deeply"})
         except QueueError as exc:
             status = next(s for cls, s in _STATUS if isinstance(exc, cls))
             self._send_json(status, {"error": type(exc).__name__, "message": str(exc)})
@@ -145,7 +147,7 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         try:
             body = json.loads(self.rfile.read(length))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (ValueError, RecursionError):  # not JSON, not UTF-8, an integer with too many digits, or nested too deep
             raise _HttpError(HTTPStatus.BAD_REQUEST, "request body must be JSON") from None
         if not isinstance(body, dict):
             raise _HttpError(HTTPStatus.BAD_REQUEST, "request body must be a JSON object")
@@ -177,8 +179,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _h_dead_letters(self, queue: str, query: dict, **_: object) -> None:
         raw = query.get("limit", ["100"])[0]
-        if not (raw.isascii() and raw.isdigit()):
-            raise InvalidArgument("limit must be a positive integer")
+        if not (raw.isascii() and raw.isdigit() and len(raw) <= 18):  # 18 digits always fit the C integer that islice needs
+            raise InvalidArgument("limit must be a positive integer of at most 18 digits")
         letters = self.service.dead_letters(queue, int(raw))
         self._send_json(HTTPStatus.OK, {"dead_letters": [_dead_letter_json(d) for d in letters]})
 
@@ -216,8 +218,7 @@ class Handler(BaseHTTPRequestHandler):
         hangs up less than one slice before a message arrives can still be leased it; the lease
         timeout covers that, as with SQS long polling.
         """
-        valid = isinstance(wait, (int, float)) and not isinstance(wait, bool) and math.isfinite(wait)
-        if not valid or not 0 <= wait <= MAX_WAIT_SECONDS:
+        if not _is_number(wait) or not 0 <= wait <= MAX_WAIT_SECONDS:
             raise InvalidArgument(f"wait_seconds must be between 0 and {MAX_WAIT_SECONDS}")
         give_up_at = time.monotonic() + wait
         while True:
