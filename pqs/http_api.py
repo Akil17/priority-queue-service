@@ -30,6 +30,7 @@ import time
 import traceback
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import NoReturn
 from urllib.parse import parse_qs, urlsplit
 
 from .models import (
@@ -129,20 +130,22 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "InternalError", "message": "unexpected server error"})
 
+    def _refuse_body(self, status: HTTPStatus, message: str) -> NoReturn:
+        """Answer without reading the body, then hang up."""
+        self.close_connection = True  # the unread body would otherwise be read as the next request
+        raise _HttpError(status, message)
+
     def _read_body(self) -> dict:
-        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
-            self.close_connection = True  # the chunks would otherwise be read as the next request
-            raise _HttpError(HTTPStatus.LENGTH_REQUIRED, "send a Content-Length; chunked bodies are not supported")
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = -1
-        if length < 0:  # read(-1) would read until the client hangs up, with no size limit
-            self.close_connection = True
-            raise _HttpError(HTTPStatus.BAD_REQUEST, "Content-Length must be a non-negative integer")
+        if "Transfer-Encoding" in self.headers:  # we only understand a plain Content-Length body
+            self._refuse_body(HTTPStatus.LENGTH_REQUIRED, "send a Content-Length; Transfer-Encoding is not supported")
+        lengths = self.headers.get_all("Content-Length", [])
+        # Two different Content-Lengths would let a body be read one way here and another way by a proxy in front.
+        if len(lengths) > 1 or (lengths and not (lengths[0].isascii() and lengths[0].isdigit())):
+            self._refuse_body(HTTPStatus.BAD_REQUEST, "send exactly one Content-Length, made of digits only")
+        digits = lengths[0].lstrip("0") if lengths else ""
+        length = int(digits or 0) if len(digits) <= 10 else MAX_BODY_BYTES + 1  # int() of thousands of digits would raise
         if length > MAX_BODY_BYTES:
-            self.close_connection = True  # the unread body would corrupt the next request
-            raise _HttpError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"request body over {MAX_BODY_BYTES} bytes")
+            self._refuse_body(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, f"request body over {MAX_BODY_BYTES} bytes")
         if length == 0:
             return {}
         try:

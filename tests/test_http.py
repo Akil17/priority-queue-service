@@ -390,3 +390,59 @@ def test_deeply_nested_bodies_get_400_not_500(api, capfd, raw):
 def test_dead_letter_limit_is_bounded_before_it_is_converted(api, limit, status):
     api("POST", "/queues", {"name": "jobs"})
     assert api("GET", f"/queues/jobs/dead-letters?limit={limit}")[0] == status
+
+
+# ----- request framing: one Content-Length, digits only -----
+
+
+def raw_exchange(port, request, wait=3.0):
+    """Send raw bytes and read until the server closes. Returns (everything received, whether it closed)."""
+    sock = socket.create_connection(("127.0.0.1", port), timeout=wait)
+    sock.sendall(request)
+    received = b""
+    try:
+        while chunk := sock.recv(65536):
+            received += chunk
+        closed = True
+    except TimeoutError:  # the server kept the connection open
+        closed = False
+    sock.close()
+    return received, closed
+
+
+def test_two_content_lengths_are_refused_and_nothing_is_smuggled(api):
+    api("POST", "/queues", {"name": "jobs"})
+    body = b"{}   GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"  # a server that believes the first length (5) sees two requests
+    request = b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+    reply, closed = raw_exchange(api.port, request)
+    assert reply.count(b"HTTP/1.1 ") == 1 and reply.startswith(b"HTTP/1.1 400")
+    assert closed
+
+
+@pytest.mark.parametrize("length", ["+5", "5_0", "5 ", " 5 ", "0x5", "5.0", "-5", "abc", "", "²"])
+def test_a_content_length_that_is_not_plain_digits_is_refused(api, length):
+    request = b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\nContent-Length: " + length.encode("latin-1") + b"\r\n\r\n{}   "
+    reply, closed = raw_exchange(api.port, request)
+    assert reply.startswith(b"HTTP/1.1 400") and closed
+
+
+@pytest.mark.parametrize("coding", ["gzip", "identity", "chunked"])
+def test_any_transfer_encoding_is_refused_with_411(api, coding):
+    body = b'{"wait_seconds": 0}'
+    request = b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: %s\r\nContent-Length: %d\r\n\r\n%s" % (coding.encode(), len(body), body)
+    reply, closed = raw_exchange(api.port, request)
+    assert reply.startswith(b"HTTP/1.1 411") and closed
+
+
+def test_a_5000_digit_content_length_is_413_not_500(api, capfd):
+    request = b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\nContent-Length: " + b"9" * 5000 + b"\r\n\r\n"
+    reply, closed = raw_exchange(api.port, request)
+    assert reply.startswith(b"HTTP/1.1 413") and closed
+    assert "Traceback" not in capfd.readouterr().err
+
+
+def test_a_content_length_with_leading_zeros_is_still_read(api):
+    api("POST", "/queues", {"name": "jobs"})
+    request = b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\nContent-Length: 000000000000019\r\nConnection: close\r\n\r\n" + b'{"wait_seconds": 0}'
+    reply, _ = raw_exchange(api.port, request)
+    assert reply.startswith(b"HTTP/1.1 204")
