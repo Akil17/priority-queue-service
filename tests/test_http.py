@@ -256,3 +256,63 @@ def test_control_characters_from_the_request_are_escaped_in_the_error_log(api, m
     sock.close()
     err = capsys.readouterr().err
     assert "\\x1b[2J\\x07" in err and "\x1b" not in err and "\x07" not in err
+
+
+# ----- binary payloads: payload_encoding "base64" -----
+
+BINARY = b"\xff\xfe\x00\x80"  # not valid UTF-8, so it could not be sent as a JSON string
+BINARY_B64 = "//4AgA=="
+
+
+def test_binary_payload_round_trips_as_base64(api):
+    api("POST", "/queues", {"name": "jobs"})
+    status, _ = api("POST", "/queues/jobs/messages", {"payload": BINARY_B64, "payload_encoding": "base64"})
+    assert status == 201
+    status, d = api("POST", "/queues/jobs/dequeue", {})
+    assert (status, d["payload"], d["payload_encoding"]) == (200, BINARY_B64, "base64")
+
+
+def test_text_payload_has_no_payload_encoding_in_the_response(api):
+    api("POST", "/queues", {"name": "jobs"})
+    api("POST", "/queues/jobs/messages", {"payload": "hello"})
+    status, d = api("POST", "/queues/jobs/dequeue", {})
+    assert (status, d["payload"]) == (200, "hello")
+    assert "payload_encoding" not in d
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"payload": "not base64!", "payload_encoding": "base64"},
+        {"payload": "//4AgA", "payload_encoding": "base64"},  # padding missing
+        {"payload": "café", "payload_encoding": "base64"},  # not ASCII
+        {"payload": BINARY_B64, "payload_encoding": "hex"},
+        {"payload": BINARY_B64, "payload_encoding": None},
+        {"payload": 5, "payload_encoding": "base64"},
+        {"payload": ["a"], "payload_encoding": "base64"},
+    ],
+)
+def test_bad_base64_requests_get_400_not_500(api, body):
+    api("POST", "/queues", {"name": "jobs"})
+    status, err = api("POST", "/queues/jobs/messages", body)
+    assert (status, err["error"]) == (400, "InvalidArgument")
+    assert api("GET", "/queues/jobs/metrics")[1]["enqueued_total"]["MEDIUM"] == 0
+
+
+def test_size_limit_is_judged_on_the_decoded_bytes(api):
+    api("POST", "/queues", {"name": "jobs", "max_payload_bytes": 4})
+    # 4 bytes are 8 characters of base64, so a limit on the text would refuse this one.
+    assert api("POST", "/queues/jobs/messages", {"payload": BINARY_B64, "payload_encoding": "base64"})[0] == 201
+    five = "//4AgAE="  # b"\xff\xfe\x00\x80\x01"
+    status, err = api("POST", "/queues/jobs/messages", {"payload": five, "payload_encoding": "base64"})
+    assert (status, err["error"]) == (413, "PayloadTooLarge")
+
+
+def test_a_dead_lettered_binary_message_shows_as_base64(api):
+    api("POST", "/queues", {"name": "jobs", "visibility_timeout": 10, "max_redeliveries": 0})
+    mid = api("POST", "/queues/jobs/messages", {"payload": BINARY_B64, "payload_encoding": "base64"})[1]["message_id"]
+    api("POST", "/queues/jobs/dequeue", {})
+    api.clock.advance(10)  # the lease runs out with no redeliveries left
+    status, body = api("GET", "/queues/jobs/dead-letters")
+    assert status == 200
+    assert [(x["message_id"], x["payload"], x["payload_encoding"]) for x in body["dead_letters"]] == [(mid, BINARY_B64, "base64")]

@@ -7,7 +7,8 @@
     PATCH /queues/{q}                           {settings...}                -> 200 settings
     GET   /queues/{q}/metrics                   JSON snapshot
     GET   /queues/{q}/dead-letters?limit=N      {"dead_letters": [...]}
-    POST  /queues/{q}/messages                  {"payload", "priority", "ttl_seconds"} -> 201 {"message_id"}
+    POST  /queues/{q}/messages                  {"payload", "payload_encoding", "priority", "ttl_seconds"} -> 201 {"message_id"}
+                                                payload_encoding is optional; "base64" sends payload as base64 text of bytes
     POST  /queues/{q}/dequeue                   {"wait_seconds"}             -> 200 delivery, 204 if none
     POST  /queues/{q}/messages/{id}/ack         {"receipt"}                  -> 200
     POST  /queues/{q}/messages/{id}/nack        {"receipt"}                  -> 200 {"outcome"}
@@ -182,10 +183,10 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.OK, {"dead_letters": [_dead_letter_json(d) for d in letters]})
 
     def _h_enqueue(self, body: dict, queue: str, **_: object) -> None:
-        _only(body, {"payload", "priority", "ttl_seconds"})
+        _only(body, {"payload", "payload_encoding", "priority", "ttl_seconds"})
         if "payload" not in body:
             raise InvalidArgument("payload is required")
-        message_id = self.service.enqueue(queue, body["payload"], body.get("priority", "MEDIUM"), body.get("ttl_seconds"))
+        message_id = self.service.enqueue(queue, _decode_payload(body), body.get("priority", "MEDIUM"), body.get("ttl_seconds"))
         self._send_json(HTTPStatus.CREATED, {"message_id": message_id})
 
     def _h_dequeue(self, body: dict, queue: str, **_: object) -> None:
@@ -269,6 +270,20 @@ def _only(body: dict, allowed: set[str]) -> None:
     unknown = set(body) - allowed
     if unknown:
         raise InvalidArgument(f"unknown fields: {sorted(unknown)}")
+
+
+def _decode_payload(body: dict) -> object:
+    """The payload to enqueue: as sent, or the bytes behind it when payload_encoding is "base64"."""
+    if "payload_encoding" not in body:
+        return body["payload"]
+    if body["payload_encoding"] != "base64":
+        raise InvalidArgument(f'payload_encoding must be "base64" when given, got {body["payload_encoding"]!r}')
+    if not isinstance(body["payload"], str):
+        raise InvalidArgument("payload must be a string of base64 text when payload_encoding is base64")
+    try:
+        return base64.b64decode(body["payload"], validate=True)
+    except ValueError:  # bad characters or padding (binascii.Error), or non-ASCII text
+        raise InvalidArgument("payload is not valid base64") from None
 
 
 def _payload_json(payload: bytes | str) -> dict:
