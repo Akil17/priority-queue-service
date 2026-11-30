@@ -102,13 +102,15 @@ class Model:
         return m
 
     def settle_call(self, kind, message_id, receipt, now):
+        if not isinstance(receipt, str) or not receipt:  # the receipt is looked at before anything else
+            return "InvalidArgument"
         self.settle(now)
         m = self.msgs.get(message_id)
         if m is None:
             return "LeaseExpired" if message_id in self.dead else "MessageNotFound"
         if m["state"] != "in_flight":
             return "LeaseExpired"
-        if receipt is not None and receipt != m["receipt"]:
+        if receipt != m["receipt"]:
             return "StaleReceipt"
         if kind == "ack":
             del self.msgs[message_id]
@@ -183,10 +185,10 @@ def test_queue_matches_the_model(seed):
         elif op < 0.78:
             kind = "ack" if op < 0.70 else "nack"
             if deliveries and rng.random() < 0.9:
-                d = rng.choice(deliveries)
-                message_id, receipt = d.message_id, rng.choice([d.receipt, None])
+                d = rng.choice(deliveries)  # any delivery so far, so the receipt may be an old one
+                message_id, receipt = d.message_id, d.receipt if rng.random() < 0.85 else rng.choice([None, ""])
             else:
-                message_id, receipt = "unknown-id", None
+                message_id, receipt = "unknown-id", rng.choice([None, "some-receipt"])
             fn = q.ack if kind == "ack" else q.nack
             got = call(fn, message_id, receipt)
             assert got == model.settle_call(kind, message_id, receipt, clock.now), where

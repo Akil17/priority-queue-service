@@ -26,7 +26,8 @@ def test_lease_entries_of_acked_messages_are_removed(make_queue):
     q.dequeue()
     for i in range(3000):
         q.enqueue(str(i))
-        q.ack(q.dequeue().message_id)
+        d = q.dequeue()
+        q.ack(d.message_id, d.receipt)
     assert len(q._leases) <= 1027  # a call starts with at most 2 x 1 in flight + 1024 (_COMPACT_MIN), then dequeue adds 1
 
 
@@ -34,5 +35,6 @@ def test_ttl_entries_of_acked_messages_are_removed(make_queue):
     q = make_queue()
     for i in range(3000):
         q.enqueue(str(i), ttl_seconds=3600)
-        q.ack(q.dequeue().message_id)
+        d = q.dequeue()
+        q.ack(d.message_id, d.receipt)
     assert len(q._expiry) <= 1025  # enqueue starts with at most 2 x 0 stored + 1024 (_COMPACT_MIN), then adds 1

@@ -81,7 +81,7 @@ def test_each_consumer_sees_priority_then_fifo_order():
     def consume(k):
         while (d := q.dequeue()) is not None:
             seen[k].append((d.priority, int(d.payload)))
-            q.ack(d.message_id)
+            q.ack(d.message_id, d.receipt)
 
     run_all([lambda k=k: consume(k) for k in range(8)])
     assert sum(map(len, seen)) == 6000

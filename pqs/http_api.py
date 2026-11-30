@@ -12,6 +12,7 @@
     POST  /queues/{q}/dequeue                   {"wait_seconds"}             -> 200 delivery, 204 if none
     POST  /queues/{q}/messages/{id}/ack         {"receipt"}                  -> 200
     POST  /queues/{q}/messages/{id}/nack        {"receipt"}                  -> 200 {"outcome"}
+                                                receipt is required: the one from the delivery; a missing or non-string one gives 400
 
 Errors come back as {"error": <type>, "message": <text>} with 400, 404, 409, 413 or 429 (queue full, or too many queues).
 Each request runs on its own thread (ThreadingHTTPServer); all locking is in the queues.
@@ -126,6 +127,7 @@ class Handler(BaseHTTPRequestHandler):
         except _HttpError as exc:
             self._send_json(exc.status, {"error": exc.status.phrase, "message": str(exc)})
         except RecursionError:  # e.g. a list nested so deep that building an error message ran out of stack
+            self.log_error("request nested too deeply: %s %s", method, self.path)
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Bad Request", "message": "request is nested too deeply"})
         except QueueError as exc:
             status = next(s for cls, s in _STATUS if isinstance(exc, cls))
@@ -142,6 +144,12 @@ class Handler(BaseHTTPRequestHandler):
         raise _HttpError(status, message)
 
     def _read_body(self) -> dict:
+        # The stdlib stops reading headers at a line it can't parse (a space before the colon, no colon) and
+        # drops that line and all after it, maybe a Content-Length; the body would then be read as a new request.
+        if self.headers.defects:
+            self._refuse_body(HTTPStatus.BAD_REQUEST, "a header line is malformed")
+        if any("\n" in value for _, value in self.headers.items()):  # a folded header (a continuation line); RFC 7230 3.2.4 lets us refuse it
+            self._refuse_body(HTTPStatus.BAD_REQUEST, "header folding is not supported")
         if "Transfer-Encoding" in self.headers:  # we only understand a plain Content-Length body
             self._refuse_body(HTTPStatus.LENGTH_REQUIRED, "send a Content-Length; Transfer-Encoding is not supported")
         lengths = self.headers.get_all("Content-Length", [])
@@ -210,9 +218,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _h_settle(self, body: dict, queue: str, message_id: str, action: str, **_: object) -> None:
         _only(body, {"receipt"})
-        receipt = body.get("receipt")
-        if receipt is not None and not isinstance(receipt, str):
-            raise InvalidArgument("receipt must be a string")
+        receipt = body.get("receipt")  # the queue refuses a missing or non-string receipt
         if action == "ack":
             self.service.ack(queue, message_id, receipt)
             self._send_json(HTTPStatus.OK, {"acked": message_id})

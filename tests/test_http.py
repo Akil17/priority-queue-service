@@ -12,11 +12,12 @@ import pytest
 
 from pqs import QueueService, http_api, service as service_module
 from pqs.http_api import MAX_BODY_BYTES, make_server
+from pqs.models import MAX_PAYLOAD_BYTES
 from tests.conftest import FakeClock
 
 
-@pytest.fixture
-def api():
+def _start_api():
+    """Start a server on a free port. Returns the call helper and the function that stops the server."""
     clock = FakeClock()
     service = QueueService(clock)
     server = make_server(service, port=0)
@@ -35,13 +36,34 @@ def api():
         except urllib.error.HTTPError as err:
             return err.code, json.loads(err.read().decode())
 
+    def stop():
+        server.shutdown()
+        server.server_close()
+        thread.join(10)
+
     call.clock = clock
     call.port = server.server_address[1]
     call.service = service
+    return call, stop
+
+
+@pytest.fixture
+def api():
+    call, stop = _start_api()
     yield call
-    server.shutdown()
-    server.server_close()
-    thread.join(10)
+    stop()
+
+
+@pytest.fixture(scope="module")
+def shared_api():
+    """One server (with a queue "jobs") for a whole table of requests, so each cell does not start its own.
+
+    For tests that don't need a clean service: they must not count on what is stored or on the clock.
+    """
+    call, stop = _start_api()
+    call("POST", "/queues", {"name": "jobs"})
+    yield call
+    stop()
 
 
 def test_full_flow_enqueue_dequeue_ack(api):
@@ -72,8 +94,24 @@ def test_timeout_redelivery_dead_letter_and_conflicts(api):
 def test_nack_returns_the_outcome(api):
     api("POST", "/queues", {"name": "jobs"})
     mid = api("POST", "/queues/jobs/messages", {"payload": "x"})[1]["message_id"]
-    api("POST", "/queues/jobs/dequeue", {})
-    assert api("POST", f"/queues/jobs/messages/{mid}/nack", {}) == (200, {"outcome": "requeued"})
+    receipt = api("POST", "/queues/jobs/dequeue", {})[1]["receipt"]
+    assert api("POST", f"/queues/jobs/messages/{mid}/nack", {"receipt": receipt}) == (200, {"outcome": "requeued"})
+
+
+@pytest.mark.parametrize("action", ["ack", "nack"])
+@pytest.mark.parametrize("body", [{}, {"receipt": None}, {"receipt": ""}, {"receipt": 7}, {"receipt": ["r"]}], ids=["missing", "null", "empty", "int", "list"])
+def test_ack_and_nack_without_a_receipt_are_refused_and_change_nothing(api, action, body):
+    api("POST", "/queues", {"name": "jobs", "visibility_timeout": 10})
+    mid = api("POST", "/queues/jobs/messages", {"payload": "x"})[1]["message_id"]
+    first = api("POST", "/queues/jobs/dequeue", {})[1]
+    api.clock.advance(10)
+    second = api("POST", "/queues/jobs/dequeue", {})[1]  # redelivered: the first holder is now late
+    status, err = api("POST", f"/queues/jobs/messages/{mid}/{action}", body)
+    assert (status, err["error"]) == (400, "InvalidArgument") and set(err) == {"error", "message"}
+    assert api("GET", "/queues/jobs/metrics")[1]["in_flight"] == 1  # nothing changed
+    status, err = api("POST", f"/queues/jobs/messages/{mid}/{action}", {"receipt": first["receipt"]})
+    assert (status, err["error"]) == (409, "StaleReceipt")
+    assert api("POST", f"/queues/jobs/messages/{mid}/ack", {"receipt": second["receipt"]}) == (200, {"acked": mid})
 
 
 def test_prometheus_endpoint(api):
@@ -124,7 +162,8 @@ def test_admin_routes(api):
         ("POST", "/queues/jobs/messages", {"payload": 5}, 400, "InvalidArgument"),
         ("POST", "/queues/jobs/messages", {"payload": "x" * 300_000}, 413, "PayloadTooLarge"),
         ("POST", "/queues/jobs/dequeue", {"wait_seconds": 999}, 400, "InvalidArgument"),
-        ("POST", "/queues/jobs/messages/abc/ack", {}, 404, "MessageNotFound"),
+        ("POST", "/queues/jobs/messages/abc/ack", {"receipt": "r"}, 404, "MessageNotFound"),
+        ("POST", "/queues/jobs/messages/abc/ack", {}, 400, "InvalidArgument"),
         ("POST", "/queues/jobs/messages/abc/ack", {"receipt": 7}, 400, "InvalidArgument"),
         ("GET", "/queues/jobs/dead-letters?limit=x", None, 400, "InvalidArgument"),
         ("GET", "/nowhere", None, 404, "Not Found"),
@@ -132,9 +171,8 @@ def test_admin_routes(api):
         ("GET", "/queues/jobs/messages", None, 405, "Method Not Allowed"),
     ],
 )
-def test_errors(api, method, path, body, status, error):
-    api("POST", "/queues", {"name": "jobs"})
-    got_status, got = api(method, path, body) if method != "DELETE" else _delete(api, path)
+def test_errors(shared_api, method, path, body, status, error):
+    got_status, got = shared_api(method, path, body) if method != "DELETE" else _delete(shared_api, path)
     assert got_status == status
     if error:
         assert got["error"] == error
@@ -344,25 +382,44 @@ NUMERIC_FIELDS = (
         ("GET", "/queues/jobs/dead-letters", "limit"),
     ]
 )
-# Not errors: a plain-integer setting may be any size of integer (a huge limit just never bites),
-# and a null ttl_seconds means "never expires".
-ACCEPTED = {(f, "huge int") for f in INT_SETTINGS} | {("ttl_seconds", "null")}
+# Not errors: a plain-integer setting may be any size of integer (a huge limit just never bites), except
+# max_payload_bytes, which has a ceiling (MAX_PAYLOAD_BYTES) so a huge one is a 400; and a null ttl_seconds means "never expires".
+ACCEPTED = {(f, "huge int") for f in INT_SETTINGS if f != "max_payload_bytes"} | {("ttl_seconds", "null")}
+
+
+def test_max_payload_bytes_cannot_be_set_above_the_ceiling(api):
+    assert api("POST", "/queues", {"name": "at-ceiling", "max_payload_bytes": MAX_PAYLOAD_BYTES})[0] == 201
+    status, err = api("POST", "/queues", {"name": "over", "max_payload_bytes": MAX_PAYLOAD_BYTES + 1})
+    assert (status, err["error"]) == (400, "InvalidArgument")
+    assert api("GET", "/queues") == (200, {"queues": ["at-ceiling"]})  # the refused queue was not created
+    status, err = api("PATCH", "/queues/at-ceiling", {"max_payload_bytes": MAX_PAYLOAD_BYTES + 1})
+    assert (status, err["error"]) == (400, "InvalidArgument")
+    assert api("GET", "/queues/at-ceiling/metrics")[1]["config"]["max_payload_bytes"] == MAX_PAYLOAD_BYTES
+
+
+def test_settings_and_metrics_json_include_the_byte_budget(api):
+    status, settings = api("POST", "/queues", {"name": "jobs", "max_bytes": 1000})
+    assert (status, settings["max_bytes"]) == (201, 1000)
+    assert api("PATCH", "/queues/jobs", {"max_bytes": 2000})[1]["max_bytes"] == 2000
+    api("POST", "/queues/jobs/messages", {"payload": "héllo"})  # 6 bytes in UTF-8
+    status, m = api("GET", "/queues/jobs/metrics")
+    assert (status, m["stored_bytes"], m["config"]["max_bytes"]) == (200, 6, 2000)
 
 
 @pytest.mark.parametrize("value_name", HOSTILE)
 @pytest.mark.parametrize("method, path, field", NUMERIC_FIELDS, ids=[f"{m} {p} {f}" for m, p, f in NUMERIC_FIELDS])
-def test_hostile_numbers_get_4xx_not_500(api, capfd, method, path, field, value_name):
+def test_hostile_numbers_get_4xx_not_500(shared_api, capfd, method, path, field, value_name):
     json_text, query_text = HOSTILE[value_name]
-    api("POST", "/queues", {"name": "jobs"})
     if field == "limit":
-        status, body = api(method, f"{path}?limit={query_text}")
+        status, body = shared_api(method, f"{path}?limit={query_text}")
     else:
-        others = {"/queues": '"name": "new", ', "/queues/jobs/messages": '"payload": "x", '}.get(path, "")
-        status, body = api(method, path, raw=f'{{{others}"{field}": {json_text}}}'.encode())
+        # The server is shared, so a queue made by a cell needs a name of its own (a taken name would answer 409, a 4xx).
+        others = {"/queues": f'"name": "new-{field}-{value_name.replace(" ", "-")}", ', "/queues/jobs/messages": '"payload": "x", '}.get(path, "")
+        status, body = shared_api(method, path, raw=f'{{{others}"{field}": {json_text}}}'.encode())
     if (field, value_name) in ACCEPTED:
         assert status in (200, 201)
-        assert api("GET", "/queues/jobs/metrics")[0] == 200  # and what was stored is usable
-        assert api("GET", "/metrics")[0] == 200
+        assert shared_api("GET", "/queues/jobs/metrics")[0] == 200  # and what was stored is usable
+        assert shared_api("GET", "/metrics")[0] == 200
     else:
         assert 400 <= status < 500 and set(body) == {"error", "message"}
     err = capfd.readouterr().err  # the server logs a traceback on any 500
@@ -378,12 +435,22 @@ NESTED_IN = '{"payload": "x", "%s": ' + "[" * 70_000 + "]" * 70_000 + "}"  # par
     [DEEP, NESTED_IN % "priority", NESTED_IN % "payload_encoding", '{"payload": "x", "priority": ' + DEEP + "}"],
     ids=["whole body", "priority 70k deep", "payload_encoding 70k deep", "priority 200k deep"],
 )
-def test_deeply_nested_bodies_get_400_not_500(api, capfd, raw):
-    api("POST", "/queues", {"name": "jobs"})
-    status, body = api("POST", "/queues/jobs/messages", raw=raw.encode())
+def test_deeply_nested_bodies_get_400_not_500(shared_api, capfd, raw):
+    status, body = shared_api("POST", "/queues/jobs/messages", raw=raw.encode())
     assert 400 <= status < 500 and set(body) == {"error", "message"}
     err = capfd.readouterr().err
     assert "Traceback" not in err and "unhandled error" not in err
+
+
+def test_a_request_that_runs_out_of_stack_is_answered_400_and_logged_without_a_traceback(shared_api, capfd, monkeypatch):
+    def too_deep():  # what a very deep body can cause; how deep it must be to do so depends on the Python version
+        raise RecursionError
+
+    monkeypatch.setattr(shared_api.service, "list_queues", too_deep)
+    status, body = shared_api("GET", "/queues")
+    assert (status, body["message"]) == (400, "request is nested too deeply")
+    err = capfd.readouterr().err
+    assert "request nested too deeply: GET /queues" in err and "Traceback" not in err
 
 
 @pytest.mark.parametrize("limit, status", [("9" * 18, 200), ("9" * 19, 400), ("9223372036854775808", 400), ("0", 400)])
@@ -420,9 +487,9 @@ def test_two_content_lengths_are_refused_and_nothing_is_smuggled(api):
 
 
 @pytest.mark.parametrize("length", ["+5", "5_0", "5 ", " 5 ", "0x5", "5.0", "-5", "abc", "", "²"])
-def test_a_content_length_that_is_not_plain_digits_is_refused(api, length):
+def test_a_content_length_that_is_not_plain_digits_is_refused(shared_api, length):
     request = b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\nContent-Length: " + length.encode("latin-1") + b"\r\n\r\n{}   "
-    reply, closed = raw_exchange(api.port, request)
+    reply, closed = raw_exchange(shared_api.port, request)
     assert reply.startswith(b"HTTP/1.1 400") and closed
 
 
@@ -446,6 +513,59 @@ def test_a_content_length_with_leading_zeros_is_still_read(api):
     request = b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\nContent-Length: 000000000000019\r\nConnection: close\r\n\r\n" + b'{"wait_seconds": 0}'
     reply, _ = raw_exchange(api.port, request)
     assert reply.startswith(b"HTTP/1.1 204")
+
+
+# A header line the stdlib parser cannot read (a space before the colon, no colon) ends the header block there:
+# that line and every header after it are dropped, so a Content-Length among them is lost and the body would be read as a new request.
+SMUGGLED = b"{}   GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"  # 5 bytes of body, then a second request
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [b"Content-Length : 5\r\n", b"Content-Length: 5\r\nX-Bad : 1\r\nX-Next: 2\r\n", b"Content-Length: 5\r\nX\t: 1\r\n", b"Content-Length: 5\r\nno colon here\r\n"],
+    ids=["bad Content-Length alone", "good Content-Length, then a bad one", "tab before the colon", "no colon"],
+)
+def test_a_header_line_that_does_not_parse_is_refused_and_nothing_is_smuggled(api, headers):
+    request = b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\n" + headers + b"\r\n" + SMUGGLED
+    reply, closed = raw_exchange(api.port, request)
+    assert reply.count(b"HTTP/1.1 ") == 1 and reply.startswith(b"HTTP/1.1 400")
+    assert closed
+
+
+def test_a_header_line_that_does_not_parse_is_refused_on_a_get_too(api):
+    reply, closed = raw_exchange(api.port, b"GET /healthz HTTP/1.1\r\nHost: x\r\nX-Bad : 1\r\n\r\nGET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert reply.count(b"HTTP/1.1 ") == 1 and reply.startswith(b"HTTP/1.1 400")
+    assert closed
+
+
+# A folded header (a line that starts with a space or tab) is part of the line above it, so a Content-Length written
+# that way is not seen as a header and its body would be read as a new request. RFC 7230 section 3.2.4 lets a server refuse it.
+NEXT_REQUEST = b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"  # as a body, a complete request of its own
+
+
+@pytest.mark.parametrize(
+    "method, path, headers",
+    [
+        ("POST", "/queues/jobs/dequeue", b"Host: x\r\n Content-Length: 5\r\n"),
+        ("POST", "/queues/jobs/dequeue", b"Host: x\r\n\tContent-Length: 5\r\n"),
+        ("POST", "/queues/jobs/dequeue", b"Host: x\r\nAccept: a,\r\n b\r\nContent-Length: 5\r\n"),
+        ("GET", "/healthz", b"Host: x\r\nAccept: a,\r\n b\r\n"),
+        ("PATCH", "/queues/jobs", b"Host: x\r\nAccept: a,\r\n b\r\nContent-Length: 5\r\n"),
+    ],
+    ids=["fold into Host", "tab fold", "fold on a harmless header", "GET", "PATCH"],
+)
+def test_a_folded_header_is_refused_and_nothing_is_smuggled(api, method, path, headers):
+    request = method.encode() + b" " + path.encode() + b" HTTP/1.1\r\n" + headers + b"\r\n" + NEXT_REQUEST
+    reply, closed = raw_exchange(api.port, request)
+    assert reply.count(b"HTTP/1.1 ") == 1 and reply.startswith(b"HTTP/1.1 400")
+    assert closed
+
+
+def test_a_request_with_ordinary_headers_is_unaffected(api):
+    request = b"POST /queues/jobs/dequeue HTTP/1.1\r\nHost: x\r\nAccept: */*\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+    reply, closed = raw_exchange(api.port, request, wait=0.5)
+    assert reply.startswith(b"HTTP/1.1 404")  # no queue named jobs here: a normal answer, and the connection stays open
+    assert not closed
 
 
 # ----- a refused body still gets its answer -----

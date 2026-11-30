@@ -68,7 +68,7 @@ class Delivery:
     message_id: str
     payload: bytes | str
     priority: Priority
-    receipt: str  # identifies this delivery; pass it to ack/nack to reject a late ack
+    receipt: str  # identifies this delivery; ack and nack require it, so a late ack from an earlier delivery is refused
     attempt: int  # 1 on the first delivery, 2 on the first redelivery, ...
 
 
@@ -125,7 +125,7 @@ class PayloadTooLarge(InvalidArgument):
 
 
 class QueueFull(QueueError):
-    """The queue holds max_messages (ready + in flight); a slot frees when one is acked, expires or is dead-lettered."""
+    """The queue holds max_messages (ready + in flight) or max_bytes of payload; room frees when a message is acked, expires or is dead-lettered."""
 
 
 class TooManyQueues(QueueError):

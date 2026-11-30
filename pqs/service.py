@@ -34,7 +34,7 @@ class QueueService:
     # ----- admin -----
 
     def create_queue(self, name: str, /, **settings: object) -> QueueConfig:
-        """Create a queue. settings: visibility_timeout, max_redeliveries, max_payload_bytes, max_dead_letters, max_messages.
+        """Create a queue. settings: visibility_timeout, max_redeliveries, max_payload_bytes, max_dead_letters, max_messages, max_bytes.
 
         Raises TooManyQueues at MAX_QUEUES queues (a name that already exists still gives QueueAlreadyExists).
         """
@@ -80,10 +80,10 @@ class QueueService:
     def dequeue(self, name: str, wait_seconds: float = 0.0) -> Delivery | None:
         return self.queue(name).dequeue(wait_seconds)
 
-    def ack(self, name: str, message_id: str, receipt: str | None = None) -> None:
+    def ack(self, name: str, message_id: str, receipt: str) -> None:
         self.queue(name).ack(message_id, receipt)
 
-    def nack(self, name: str, message_id: str, receipt: str | None = None) -> str:
+    def nack(self, name: str, message_id: str, receipt: str) -> str:
         return self.queue(name).nack(message_id, receipt)
 
     def dead_letters(self, name: str, limit: int = 100) -> list[DeadLetter]:
