@@ -4,6 +4,20 @@ An in-memory, thread-safe priority queue service in Python. It has three priorit
 
 There are no runtime dependencies. The tests need `pytest`. Requires Python 3.11 or later; the suite was run on 3.11 and 3.14.
 
+## How it fits together
+
+```mermaid
+flowchart LR
+    P["Producers"] -->|"enqueue"| API["HTTP API or library calls"]
+    C["Consumers"] -->|"dequeue, ack, nack"| API
+    M["Monitoring"] -->|"GET /metrics"| API
+    API --> S["QueueService: finds the queue by name"]
+    S --> Q["Queue: one lock per queue"]
+    Q --> R["Ready: one heap per priority"]
+    Q --> L["In flight: heap of lease deadlines"]
+    Q --> D["Dead-letter store"]
+```
+
 ## Key decisions
 
 | Decision | What I chose | What it gives up | Why |
@@ -54,9 +68,10 @@ The brief leaves these points open. These are the rules I chose, each with the o
 
 1. **Strict priority.** HIGH is always served before MEDIUM, and MEDIUM before LOW. LOW can starve if HIGH traffic never stops. To change: `Queue._pop_ready` (weighted round-robin or aging would go there).
 2. **A redelivered message keeps its original place** in its priority line. It is still ordered by first arrival, so it is next in line ahead of newer messages. To change: `Queue._fail` (give it a new sequence number to send it to the back).
-3. **Acknowledge is by message ID, as the brief says, with an optional receipt.** The rule: an ack succeeds only while the message is in flight, and if a receipt is passed it must belong to the current delivery.
-   - An ack after the lease ran out gets 409 `LeaseExpired`. The message is redelivered, which is the at-least-once behaviour.
-   - Without a receipt the service cannot tell the original consumer from the one now holding the message, so an id-only late ack is accepted while anyone holds it. Passing the receipt closes that gap.
+3. **A late ack from an earlier delivery is refused.** Acknowledge is by message ID, as the brief says. Each delivery also carries a receipt, which the consumer passes back with its ack.
+   - A consumer whose lease ran out gets 409 `LeaseExpired`. The message is redelivered, which is the at-least-once behaviour.
+   - If the message has since gone to a second consumer, the first consumer's ack with its old receipt gets 409 `StaleReceipt`, and the second consumer's delivery is untouched.
+   - The receipt is optional. An ack with the ID alone cannot be told apart from the current holder's, so it is accepted while anyone holds the message. The stubs always pass the receipt.
    - To change: `Queue._held`.
 4. **The retry limit counts redeliveries.** With `max_redeliveries = N`, a message is delivered at most N + 1 times. The failure after the last allowed redelivery moves it to the dead-letter store. A failure is a lease running out or a nack. To change: `Queue._fail`.
 5. **A message whose TTL passes is deleted and counted** (`pq_expired_total`), not dead-lettered. The dead-letter store is for messages that failed processing and need someone to look at them; an expired message is one the producer said is useless after that time. If its TTL passes while it is in flight, the consumer can still ack it. If that delivery then fails, the message expires instead of being retried. A lease that runs out counts as failing at its deadline, not when the service next looks, so the outcome (retry, dead-letter or expire) never depends on when the next call happens. To change: `Queue._fail` and `Queue._housekeep`.
@@ -97,11 +112,20 @@ counters    ready per priority, in flight, enqueued/acked per priority, redelive
             wait-time histogram per priority
 ```
 
-```
-enqueue -> READY --dequeue--> IN_FLIGHT --ack--> deleted
-             ^                    | lease ran out, or nack
-             +---- requeued ------+---- redeliveries used up --> DEAD (dead-letter store)
-                                  +---- TTL passed ------------> deleted, counted as expired
+Message life cycle:
+
+```mermaid
+stateDiagram-v2
+    [*] --> READY: enqueue
+    READY --> IN_FLIGHT: dequeue
+    IN_FLIGHT --> ACKED: ack
+    IN_FLIGHT --> READY: lease ran out or nack, retries left
+    IN_FLIGHT --> DEAD: lease ran out or nack, retries used up
+    IN_FLIGHT --> EXPIRED: delivery failed after the TTL passed
+    READY --> EXPIRED: TTL passed while waiting
+    ACKED --> [*]: deleted
+    EXPIRED --> [*]: deleted and counted
+    DEAD --> [*]: kept in the dead-letter store
 ```
 
 **Why heaps and not FIFO lists.** Take A, B and C, all HIGH. Two consumers take A and then B and never ack. A's lease runs out first, so a FIFO list would put A back at the front, and then B in front of A, which serves B before A. A heap keyed by arrival number puts both back where they were. With 3 fixed priorities the cost is a few comparisons per operation (log2 of 1 million is 20).
