@@ -4,7 +4,7 @@ import re
 
 import pytest
 
-from pqs import QueueFull, QueueMetrics, QueueService
+from pqs import Queue, QueueConfig, QueueFull, QueueMetrics, QueueService
 from pqs.metrics import WAIT_BUCKETS, Histogram, RateWindow, render_prometheus
 
 
@@ -95,11 +95,62 @@ def test_prometheus_output_is_well_formed():
     assert "# TYPE pq_messages_ready gauge" in text
 
 
+_LABEL = r'[a-zA-Z_][a-zA-Z0-9_]*="(?:[^"\\\n]|\\[\\"n])*"'  # name="value", with \\, \" and \n escapes
+FULL_SAMPLE = re.compile(
+    rf"^(?P<name>[a-zA-Z_:][a-zA-Z0-9_:]*)\{{(?P<labels>{_LABEL}(?:,{_LABEL})*)\}} "
+    r"(?P<value>[-+]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][-+]?[0-9]+)?|[-+]?Inf|NaN)$"
+)
+
+
+def test_every_line_of_the_prometheus_output_is_well_formed(clock):
+    # Two queues with ready, in-flight, acked and dead-lettered messages; one name needs escaping.
+    queues = [Queue(name, QueueConfig(visibility_timeout=5, max_redeliveries=0), clock) for name in ["emails", 'odd "name"}\\']]
+    for q in queues:
+        q.enqueue("a", "HIGH")
+        q.enqueue("b", "LOW")
+        clock.advance(0.3)
+        q.ack(q.dequeue().message_id)
+        q.dequeue()  # never acked: dead-lettered when its lease runs out
+        q.enqueue("c")
+        clock.advance(5)
+    text = render_prometheus([q.metrics() for q in queues])
+    helped, kinds = set(), {}
+    buckets, counts = {}, {}  # by (histogram, labels without le)
+    for line in text.splitlines():
+        if line.startswith("# HELP "):
+            helped.add(line.split()[2])
+            continue
+        if line.startswith("# TYPE "):
+            _, _, name, kind = line.split()
+            assert kind in ("counter", "gauge", "histogram"), line
+            kinds[name] = kind
+            continue
+        match = FULL_SAMPLE.match(line)
+        assert match, line
+        name, labels = match["name"], match["labels"]
+        metric = name
+        for suffix in ("_bucket", "_sum", "_count"):
+            if name.endswith(suffix) and kinds.get(name.removesuffix(suffix)) == "histogram":
+                metric = name.removesuffix(suffix)
+        assert metric in helped and metric in kinds, f"no # HELP and # TYPE before: {line}"
+        if metric != name and name.endswith("_bucket"):
+            series, le = labels.rsplit(",le=", 1)
+            buckets.setdefault((metric, series), []).append((le, float(match["value"])))
+        elif metric != name and name.endswith("_count"):
+            counts[(metric, labels)] = float(match["value"])
+    assert len(buckets) == 6  # 2 queues x 3 priorities
+    for series, rows in buckets.items():
+        values = [value for _, value in rows]
+        assert values == sorted(values), f"buckets decrease: {series}"
+        assert rows[-1] == ('"+Inf"', counts[series]), f"+Inf is not the count: {series}"
+
+
 def test_prometheus_label_values_are_escaped():
     m = QueueMetrics(
         queue='we"ird\\name',
         ready={},
         in_flight=0,
+        stored_bytes=0,
         dead_letters=0,
         oldest_ready_age_seconds=0.0,
         enqueued_total={},
@@ -127,6 +178,18 @@ def test_refused_enqueues_are_counted(make_queue):
     text = render_prometheus([m])
     assert "# TYPE pq_enqueue_rejected_total counter" in text
     assert 'pq_enqueue_rejected_total{queue="test"} 3' in text
+
+
+def test_stored_bytes_counts_ready_and_in_flight_payloads(make_queue):
+    q = make_queue()
+    q.enqueue("abc")
+    q.enqueue("é")  # 2 bytes in UTF-8
+    q.dequeue()  # in flight still counts
+    m = q.metrics()
+    assert m.stored_bytes == 5
+    text = render_prometheus([m])
+    assert "# TYPE pq_stored_bytes gauge" in text
+    assert 'pq_stored_bytes{queue="test"} 5' in text
 
 
 # ----- wait time: enqueue to first delivery -----

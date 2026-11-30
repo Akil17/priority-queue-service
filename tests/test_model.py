@@ -14,12 +14,22 @@ import pytest
 from pqs import Priority, Queue, QueueConfig, QueueError
 from tests.conftest import FakeClock
 
+# Settings the runs change mid-run, and the values they pick from. max_dead_letters stays high so no
+# dead letter is dropped; max_payload_bytes never matters for these 2 to 4 byte payloads.
+SETTINGS = [
+    ("visibility_timeout", [1.0, 5.0, 10.0]),
+    ("max_redeliveries", [0, 1, 3]),
+    ("max_messages", [3, 10, 10**6]),
+    ("max_bytes", [10, 30, 10**9]),
+]
+
 
 class Model:
-    def __init__(self, visibility_timeout, max_redeliveries, max_messages):
+    def __init__(self, visibility_timeout, max_redeliveries, max_messages, max_bytes):
         self.vt = visibility_timeout
         self.max_redeliveries = max_redeliveries
         self.max_messages = max_messages
+        self.max_bytes = max_bytes
         self.msgs = {}  # id -> dict
         self.arrivals = 0
         self.dead = set()
@@ -29,11 +39,12 @@ class Model:
         self.rejected = 0
         self.redelivered = {"timeout": 0, "nack": 0}
 
-    def add(self, message_id, priority, ttl, now):
+    def add(self, message_id, payload, priority, ttl, now):
         self.arrivals += 1
         self.enqueued += 1
         self.msgs[message_id] = {
             "id": message_id,
+            "size": len(payload.encode("utf-8")),
             "priority": int(priority),
             "arrival": self.arrivals,
             "enqueued_at": now,
@@ -45,9 +56,17 @@ class Model:
             "receipt": None,
         }
 
-    def is_full(self, now):
+    def refusal(self, payload, now):
+        """Which limit refuses this payload ("messages" or "bytes"), or None if it fits."""
         self.settle(now)
-        return len(self.msgs) >= self.max_messages  # msgs holds only ready and in-flight messages
+        if len(self.msgs) >= self.max_messages:  # msgs holds only ready and in-flight messages
+            return "messages"
+        if self.stored_bytes() + len(payload.encode("utf-8")) > self.max_bytes:
+            return "bytes"
+        return None
+
+    def stored_bytes(self):
+        return sum(m["size"] for m in self.msgs.values())
 
     def settle(self, now):
         expired_leases = [m for m in self.msgs.values() if m["state"] == "in_flight" and m["deadline"] <= now]
@@ -97,6 +116,14 @@ class Model:
             return None
         return self.fail(m, now, "nack")
 
+    def configure(self, now, name, value):
+        # The queue's rule: new settings apply to the next dequeue or failure; current leases keep their deadlines.
+        self.settle(now)  # failures already due are judged under the old settings
+        if name == "visibility_timeout":
+            self.vt = value
+        else:
+            setattr(self, name, value)  # max_redeliveries, max_messages or max_bytes
+
     def ready_counts(self):
         counts = {p.name: 0 for p in Priority}
         for m in self.msgs.values():
@@ -123,9 +150,12 @@ def test_queue_matches_the_model(seed):
     vt = rng.choice([1.0, 5.0, 10.0])
     max_redeliveries = rng.choice([0, 1, 3])
     max_messages = rng.choice([3, 10, 10**6, 10**6])  # small limits in half the runs, so refused enqueues happen often
-    config = QueueConfig(visibility_timeout=vt, max_redeliveries=max_redeliveries, max_dead_letters=10**6, max_messages=max_messages)
+    max_bytes = rng.choice([10, 30, 10**9, 10**9])  # payloads are 2 to 4 bytes, so 10 and 30 bytes hold a few messages
+    config = QueueConfig(
+        visibility_timeout=vt, max_redeliveries=max_redeliveries, max_dead_letters=10**6, max_messages=max_messages, max_bytes=max_bytes
+    )
     q = Queue("model", config, clock)
-    model = Model(vt, max_redeliveries, max_messages)
+    model = Model(vt, max_redeliveries, max_messages, max_bytes)
     deliveries = []
 
     for step in range(200):
@@ -134,13 +164,14 @@ def test_queue_matches_the_model(seed):
         if op < 0.30:
             priority = rng.choice(list(Priority))
             ttl = rng.choice([None, None, 1.0, 3.0, 7.0])
-            full = model.is_full(clock.now)
-            got = call(q.enqueue, f"m{step}", priority, ttl)
-            assert (got == "QueueFull") == full, where
-            if full:
+            payload = f"m{step}"
+            refused = model.refusal(payload, clock.now)
+            got = call(q.enqueue, payload, priority, ttl)
+            assert (got == "QueueFull") == (refused is not None), where
+            if refused:
                 model.rejected += 1
             else:
-                model.add(got, priority, ttl, clock.now)
+                model.add(got, payload, priority, ttl, clock.now)
         elif op < 0.55:
             d = q.dequeue()
             expected = model.dequeue(clock.now)
@@ -159,6 +190,12 @@ def test_queue_matches_the_model(seed):
             fn = q.ack if kind == "ack" else q.nack
             got = call(fn, message_id, receipt)
             assert got == model.settle_call(kind, message_id, receipt, clock.now), where
+        elif op < 0.82:
+            name, values = rng.choice(SETTINGS)
+            value = rng.choice(values)
+            clock.advance(rng.choice([0.0, 0.5, vt]))  # so leases can run out just before the change
+            q.configure(**{name: value})
+            model.configure(clock.now, name, value)
         else:
             clock.advance(rng.choice([0.5, 1.0, vt, rng.uniform(0, 2 * vt)]))
 
@@ -167,6 +204,7 @@ def test_queue_matches_the_model(seed):
         model.settle(clock.now)
         assert m.ready == model.ready_counts(), where
         assert m.in_flight == sum(1 for x in model.msgs.values() if x["state"] == "in_flight"), where
+        assert m.stored_bytes == model.stored_bytes(), where
         assert sum(m.enqueued_total.values()) == model.enqueued, where
         assert sum(m.acked_total.values()) == model.acked, where
         assert (m.expired_total, m.dead_lettered_total) == (model.expired, len(model.dead)), where
