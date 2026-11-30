@@ -4,6 +4,20 @@ An in-memory, thread-safe priority queue service in Python. It has three priorit
 
 There are no runtime dependencies. The tests need `pytest`. Requires Python 3.11 or later; the suite was run on 3.11 and 3.14.
 
+## Key decisions
+
+| Decision | What I chose | What it gives up | Why |
+|---|---|---|---|
+| Storage | In memory | Nothing survives a restart | The brief is about ordering, leases and thread safety. The durable design is under Durability. |
+| Ordering | Strict priority, with one heap per priority ordered by arrival | LOW can starve under constant HIGH traffic | A message that comes back after a timeout keeps its place in line, which a plain FIFO list can't do. |
+| Locking | One lock per queue | No parallel work inside one queue | A dequeue changes several structures together. Measured at about 70,000 messages/s with 8 threads, and the interpreter lock caps one queue anyway. |
+| Timeouts | No background threads. Every call first applies the timeouts that are due | One call can pay for a burst (about 86 ms for 100,000 timeouts at once) | State is exact whenever anyone looks, and tests run on a fake clock. |
+| Acknowledge | By message id, with an optional receipt for each delivery | Without the receipt, a late ack can remove another consumer's delivery | The brief says ack by id. The receipt closes the gap for callers who pass it. |
+| Limits | A full queue refuses new messages. A full dead-letter store drops its oldest entry | Producers must handle a refusal, and old dead letters can be lost | Memory stays bounded, and every refusal and drop is counted. |
+| Metrics | Counters updated on every change | A little bookkeeping on each operation | Reading metrics never scans the queue. |
+
+Each decision is explained below, with the assumptions behind it.
+
 ## Run it
 
 ```bash
@@ -138,6 +152,20 @@ The service does not solve two related problems:
 - **Oldest age.** It is measured from first enqueue, so a message that keeps failing looks old. That makes a stuck message easy to spot.
 - **Wait time.** `pq_wait_seconds` is observed once per message, at its first delivery, so a redelivery doesn't count the same wait again. The buckets run from 1 ms to 300 s.
 - **Cost.** Nothing in the metrics path scans the queue.
+
+## Extending it
+
+Where each likely change would go. None of these is built.
+
+| Change | Where it goes | What else changes |
+|---|---|---|
+| Extend a lease (heartbeat for long jobs) | A new `Queue.extend(message_id, receipt, seconds)`: check with `_held`, then push a new entry on `_leases` | A lease entry is matched to its message by delivery number, so the old entry would still fire at the old deadline. Store the current deadline on the message, and have `_housekeep`, `_next_lease_deadline` and `_is_live_lease` ignore entries that don't match it. |
+| Batch dequeue | A `max_messages` argument on `dequeue`: repeat `_pop_ready` and `_lease` under the same lock hold | One receipt per message, made before taking the lock. The batch is in priority order because it is taken in one lock hold. |
+| A visibility timeout per dequeue | An argument on `dequeue`, passed to `_lease`, which computes the deadline | Nothing else. Each lease entry already carries its own deadline. |
+| Delayed delivery | A `delay_seconds` argument on `enqueue`, a new DELAYED state, and a heap of (visible at, arrival number, id) that `_housekeep` drains into `_push_ready` | A waiting dequeue must also wake at the next "visible at" time, as it does for lease deadlines. Delayed messages stay out of the ready counts and the oldest-age metric. |
+| Replay dead letters (redrive) | A new `Queue.redrive(limit)` next to `dead_letters` | A dead letter must keep its arrival number, enqueue time and TTL so the message can be rebuilt. The bookkeeping check in `check_invariants` needs a "redriven" count. |
+| Stop LOW starving | `_pop_ready` only: for example, serve one lower-priority message after every N higher ones, or serve any message that has waited longer than a limit | The ordering tests and the reference model's "next message" rule. |
+| Survive a restart | A log write at each state change: `enqueue`, `_lease`, `ack`, the three outcomes in `_fail`, and TTL expiry in `_housekeep` | Times in the log (see Durability), and replay on start. |
 
 ## Testing
 
