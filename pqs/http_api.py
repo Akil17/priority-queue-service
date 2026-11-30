@@ -296,9 +296,13 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write(f"{self.address_string()} - {message}\n")
 
 
+class _Server(ThreadingHTTPServer):
+    request_queue_size = 128  # the default of 5 made busy clients wait for a SYN retransmit (0.6 to 2 s) in connection setup
+
+
 def make_server(service: QueueService, host: str = "127.0.0.1", port: int = 8080, quiet: bool = True) -> ThreadingHTTPServer:
     handler = type("BoundHandler", (Handler,), {"service": service, "quiet": quiet})
-    server = ThreadingHTTPServer((host, port), handler)
+    server = _Server((host, port), handler)
     server.daemon_threads = True
     return server
 

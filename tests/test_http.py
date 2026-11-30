@@ -496,3 +496,11 @@ def test_a_client_that_floods_is_cut_off_at_the_byte_cap(api, monkeypatch):
     monkeypatch.setattr(http_api, "DRAIN_SECONDS", 30)  # so only the byte cap can end it
     cut_off_after, sent = _keep_sending_after_a_413(api.port, b"x" * 65536, pause=0, give_up_after=10)
     assert cut_off_after is not None and cut_off_after < 5.0
+
+
+def test_the_server_listens_with_a_backlog_of_128():
+    server = make_server(QueueService(), port=0)
+    try:
+        assert server.request_queue_size == 128  # socketserver's default of 5 made new connections wait on busy runs
+    finally:
+        server.server_close()
