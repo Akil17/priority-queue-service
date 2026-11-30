@@ -31,7 +31,7 @@ It found nothing wrong in the queue logic. It found gaps around it. Fixed in com
 
 ## Round 3: two outside reviews, run apart from the build session
 
-Both reviewers were given the repository and the brief. I reproduced each finding before fixing it, except where marked.
+I reproduced the two timing bugs and every HTTP finding below before fixing them. The limits (bytes, payload ceiling, number of queues), the test gaps and the wording points I accepted on reading the code. One finding I could not reproduce, and it is marked.
 
 ### Queue logic
 
@@ -54,7 +54,7 @@ Both reviewers were given the repository and the brief. I reproduced each findin
 | A body over the limit got a broken connection, not the documented 413 | The server reads and discards a refused body, within byte and time caps, so the client can read the answer (`247ead6`) | `test_a_body_over_the_limit_gets_its_413_even_when_the_client_sends_all_of_it`, `test_a_client_that_floods_is_cut_off_at_the_byte_cap` |
 | Bytes payloads could be returned over HTTP but not sent | `"payload_encoding": "base64"` on enqueue (`0cc50b7`) | `test_binary_payload_round_trips_as_base64` |
 | `max_payload_bytes` could be set above what the request-size cap can carry | A ceiling of 256 KiB (`16df995`) | `test_max_payload_bytes_cannot_be_set_above_the_ceiling` |
-| About 1% of calls from clients opening a new connection per call stalled in connection setup | Listen backlog of 128 (`9e1fa84`) | `test_the_server_listens_with_a_backlog_of_128`, `bench/http_latency.py` |
+| About 1% of calls from clients opening a new connection per call stalled in connection setup | Listen backlog of 128 (`9e1fa84`) | `test_the_server_listens_with_a_backlog_of_128` |
 
 ### Tests and claims
 
