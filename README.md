@@ -309,6 +309,7 @@ For rates, a day is about 100,000 seconds. So 1 million messages a day is only a
   - It is one slow call, not a slower queue: each timeout is paid for once.
   - Spreading the work over several calls would bound the pause. But then a dequeue could serve a LOW message while a timed-out HIGH one was still waiting to go back, so I kept the exact rule. A production version would use a background sweeper and accept that small window.
 - **A new earliest lease wakes every waiting consumer.** When nothing else is in flight, each dequeue wakes all the consumers that are long-polling on that queue, and all but one go back to sleep. It keeps the wake-up rule simple enough to check by reading, at a cost that grows with the number of waiters. A timer thread would remove it.
+- **HTTP parsing is the standard library's, and it is lenient.** Before trusting it, the server refuses the request-splitting forms I know of: more than one `Content-Length`, a `Content-Length` that isn't plain digits, any `Transfer-Encoding`, a header line that doesn't parse, a folded header, and a lone CR in a header line. In production it should still sit behind a strict proxy, or use a hardened server.
 - **A refused upload can still see a reset past 8 MiB or 2 s.** The server reads and discards a refused body so the client can read the answer, but only up to those caps.
 
 ## What I would add with more time
