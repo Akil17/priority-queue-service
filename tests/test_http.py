@@ -551,8 +551,9 @@ NEXT_REQUEST = b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n"  # as a body, a compl
         ("POST", "/queues/jobs/dequeue", b"Host: x\r\nAccept: a,\r\n b\r\nContent-Length: 5\r\n"),
         ("GET", "/healthz", b"Host: x\r\nAccept: a,\r\n b\r\n"),
         ("PATCH", "/queues/jobs", b"Host: x\r\nAccept: a,\r\n b\r\nContent-Length: 5\r\n"),
+        ("POST", "/queues/jobs/dequeue", b"Host: x\r\nX-A: a\rContent-Length: 5\r\n"),  # a lone CR, which some proxies read as a line end
     ],
-    ids=["fold into Host", "tab fold", "fold on a harmless header", "GET", "PATCH"],
+    ids=["fold into Host", "tab fold", "fold on a harmless header", "GET", "PATCH", "lone CR"],
 )
 def test_a_folded_header_is_refused_and_nothing_is_smuggled(api, method, path, headers):
     request = method.encode() + b" " + path.encode() + b" HTTP/1.1\r\n" + headers + b"\r\n" + NEXT_REQUEST

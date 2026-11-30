@@ -97,6 +97,10 @@ class Handler(BaseHTTPRequestHandler):
     quiet = True
     drain_body = False  # set when a request is refused without reading its body
 
+    def setup(self) -> None:
+        super().setup()
+        self.rfile = _LineRecorder(self.rfile)  # keeps the raw request and header lines for _read_body to check
+
     def do_GET(self) -> None:
         self._dispatch("GET")
 
@@ -148,8 +152,12 @@ class Handler(BaseHTTPRequestHandler):
         # drops that line and all after it, maybe a Content-Length; the body would then be read as a new request.
         if self.headers.defects:
             self._refuse_body(HTTPStatus.BAD_REQUEST, "a header line is malformed")
-        if any("\n" in value for _, value in self.headers.items()):  # a folded header (a continuation line); RFC 7230 3.2.4 lets us refuse it
-            self._refuse_body(HTTPStatus.BAD_REQUEST, "header folding is not supported")
+        # The stdlib parser also accepts two forms that a proxy in front may read differently, so the raw header
+        # lines are checked here: a folded header (a line starting with a space or tab; RFC 7230 3.2.4 lets us
+        # refuse it), and a lone CR inside a line, which the parser treats as a line end.
+        raw_lines, self.rfile.lines = self.rfile.lines[1:], []  # [1:] skips the request line
+        if any(line[:1] in (b" ", b"\t") or b"\r" in line.removesuffix(b"\n").removesuffix(b"\r") for line in raw_lines):
+            self._refuse_body(HTTPStatus.BAD_REQUEST, "a header line is folded or contains a lone CR")
         if "Transfer-Encoding" in self.headers:  # we only understand a plain Content-Length body
             self._refuse_body(HTTPStatus.LENGTH_REQUIRED, "send a Content-Length; Transfer-Encoding is not supported")
         lengths = self.headers.get_all("Content-Length", [])
@@ -302,6 +310,22 @@ class Handler(BaseHTTPRequestHandler):
         # string) are escaped so they can't forge log lines or drive the terminal; tracebacks keep "\n".
         message = (format % args).translate(_LOG_ESCAPES)
         sys.stderr.write(f"{self.address_string()} - {message}\n")
+
+
+class _LineRecorder:
+    """Wraps the request stream: every call passes through, and the lines read with readline are kept."""
+
+    def __init__(self, stream) -> None:
+        self._stream = stream
+        self.lines: list[bytes] = []
+
+    def readline(self, *args: int) -> bytes:
+        line = self._stream.readline(*args)
+        self.lines.append(line)
+        return line
+
+    def __getattr__(self, name: str):
+        return getattr(self._stream, name)
 
 
 class _Server(ThreadingHTTPServer):
