@@ -20,6 +20,10 @@ def test_entries_of_messages_that_expired_while_waiting_are_removed(make_queue, 
 
 def test_lease_entries_of_acked_messages_are_removed(make_queue):
     q = make_queue(visibility_timeout=3600)
+    # A lease that stays live at the top of the heap: stale entries below it are only removed by
+    # compaction (a new lease also drops stale entries, but only from the top).
+    q.enqueue("held")
+    q.dequeue()
     for i in range(3000):
         q.enqueue(str(i))
         q.ack(q.dequeue().message_id)

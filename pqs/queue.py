@@ -321,11 +321,13 @@ class Queue:
             self._wait_time[msg.priority].observe(now - msg.enqueued_at)
         msg.receipt = receipt
         deadline = now + self._config.visibility_timeout
+        earliest = self._next_lease_deadline()
         heapq.heappush(self._leases, (deadline, msg.seq, msg.deliveries, msg.id))
         self._in_flight += 1
-        # A waiter that went to sleep before this lease existed doesn't know its deadline. Wake one
-        # so it re-caps its sleep; it hands the same signal on when it takes the message later.
-        self._wakeup.notify()
+        # Rule: no waiter sleeps past the earliest live lease deadline. Each caps its sleep at that
+        # deadline when it goes to sleep, and only a new lease can make it earlier, so wake them all then.
+        if earliest is None or deadline < earliest:
+            self._wakeup.notify_all()
         return Delivery(msg.id, msg.payload, msg.priority, receipt, msg.deliveries)
 
     def _held(self, message_id: str, receipt: str | None) -> _Message:

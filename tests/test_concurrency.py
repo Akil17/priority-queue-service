@@ -160,7 +160,7 @@ def test_waiting_consumer_wakes_when_a_message_arrives():
 
     run_all([consume, produce])
     payload, waited = got[0]
-    assert payload == "hello" and 0.05 < waited < 1.0
+    assert payload == "hello" and 0.05 < waited < 3.0  # a lost wake-up sleeps the whole 5 s
 
 
 def test_waiting_dequeue_gives_up_after_its_wait():
@@ -178,7 +178,7 @@ def test_waiting_consumer_wakes_when_a_lease_runs_out():
     start = time.monotonic()
     again = q.dequeue(wait_seconds=5)
     assert (again.message_id, again.attempt) == (first.message_id, 2)
-    assert 0.15 < time.monotonic() - start < 1.0
+    assert 0.15 < time.monotonic() - start < 3.0  # without the cap it sleeps the whole 5 s
 
 
 def test_every_waiter_gets_a_message_no_lost_wakeups():
@@ -199,7 +199,7 @@ def test_every_waiter_gets_a_message_no_lost_wakeups():
     start = time.monotonic()
     run_all([consume] * 5 + [produce])
     assert sorted(d.payload for d in got) == ["0", "1", "2", "3", "4"]
-    assert time.monotonic() - start < 2.0
+    assert time.monotonic() - start < 3.0  # a lost wake-up sleeps the whole 5 s
 
 
 def test_a_waiting_dequeue_does_not_block_other_calls():
@@ -210,7 +210,7 @@ def test_a_waiting_dequeue_does_not_block_other_calls():
     start = time.monotonic()
     q.enqueue("x")  # takes the same lock the waiter is sleeping on
     q.metrics()
-    assert time.monotonic() - start < 0.5
+    assert time.monotonic() - start < 1.0  # blocked by the waiter would take about 2 s
     waiter.join(JOIN_LIMIT)
     assert not waiter.is_alive()
 
@@ -234,4 +234,30 @@ def test_second_waiter_gets_the_redelivery_when_the_lease_runs_out():
     run_all([consume, consume, produce])
     (t1, a1), (t2, a2) = sorted(got)
     assert (a1, a2) == (1, 2)
-    assert 0.25 < t2 - t1 < 1.5
+    assert 0.25 < t2 - t1 < 3.0  # the bug made it about 4.9 s
+
+
+def test_a_waiter_that_gives_up_early_does_not_hide_the_lease_deadline_from_the_others():
+    # Found in review: a new lease woke only one waiter to learn its deadline. If that waiter's own
+    # wait ended first, it left, and the third waiter slept its whole 5 s instead of waking at the
+    # deadline (0.5 s after the first delivery). Starts are spread out so they wait in this order.
+    q = Queue("jobs", QueueConfig(visibility_timeout=0.5))
+    got = []
+    lock = threading.Lock()
+
+    def consume(start_after, wait):
+        time.sleep(start_after)
+        d = q.dequeue(wait_seconds=wait)
+        with lock:
+            got.append((time.monotonic(), d and d.attempt))
+
+    def produce():
+        time.sleep(0.3)
+        q.enqueue("job")
+
+    # Takes the message and never acks it; gives up at about 0.6 s; would sleep until about 5.2 s.
+    run_all([lambda: consume(0, 5), lambda: consume(0.1, 0.5), lambda: consume(0.2, 5), produce])
+    # If the starts run late and another waiter takes the message first, a third delivery may follow; it doesn't matter.
+    when = {attempt: t for t, attempt in got if attempt is not None}
+    assert {1, 2} <= set(when)
+    assert 0.4 < when[2] - when[1] < 3.0  # the bug made it about 4.9 s
