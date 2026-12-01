@@ -75,7 +75,7 @@ Dead-letter workers (`dequeue_dead_letter`, `ack_dead_letter`, `nack_dead_letter
 
 | Finding | Fix | Test |
 |---|---|---|
-| Nothing limited how many dead letters workers could hold. With `max_dead_letters` at 2, a worker that took letters and never acked them held 50, and none were dropped | Workers hold at most `max_dead_letters` letters at once; at that limit a take returns nothing (`62b61b9`) | `test_a_worker_that_takes_dead_letters_and_never_acks_holds_at_most_the_cap` |
+| Nothing limited how many dead letters workers could hold. With `max_dead_letters` at 2, a worker that took letters and never acked them held 50, and none were dropped | Workers hold at most `max_dead_letters` letters at once; at that limit a take returns nothing (`4aec623`) | `test_a_worker_that_takes_dead_letters_and_never_acks_holds_at_most_the_cap` |
 
 ## What the tests could not see
 
