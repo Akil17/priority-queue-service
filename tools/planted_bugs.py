@@ -169,6 +169,48 @@ BUGS = [
         "if False:",
         "tests/test_delivery.py::test_ack_without_a_receipt_is_refused_and_changes_nothing",
     ),
+    (
+        "a new earliest lease does not wake dead-letter waiters",
+        "pqs/queue.py",
+        "            self._wakeup.notify_all()\n            self._dead_wakeup.notify_all()\n",
+        "            self._wakeup.notify_all()\n",
+        "tests/test_concurrency.py::test_a_dead_letter_worker_wakes_when_a_main_lease_running_out_makes_a_dead_letter",
+    ),
+    (
+        "a main ack or nack also finds dead letters, so it accepts a dead-letter receipt",
+        "pqs/queue.py",
+        "msg = self._messages.get(message_id)\n        if msg is None:\n            if message_id in self._dead:",
+        "msg = self._find(message_id)\n        if msg is None:\n            if message_id in self._dead:",
+        "tests/test_delivery.py::test_a_main_ack_or_nack_with_a_dead_letter_receipt_is_refused_and_the_letter_stays_held",
+    ),
+    (
+        "a dead-letter delivery is not counted, so the old main lease entry times it out",
+        "pqs/queue.py",
+        "msg.deliveries += 1  # also for a dead letter",
+        "msg.deliveries += msg.letter is None  # also for a dead letter",
+        "tests/test_delivery.py::test_an_old_main_lease_does_not_time_out_the_held_dead_letter",
+    ),
+    (
+        "lease entries are looked up in the main store only",
+        "pqs/queue.py",
+        "msg = self._find(message_id)\n        return msg if msg is not None and msg.state is State.IN_FLIGHT",
+        "msg = self._messages.get(message_id)\n        return msg if msg is not None and msg.state is State.IN_FLIGHT",
+        "tests/test_delivery.py::test_a_held_dead_letter_comes_back_though_other_leases_were_made_meanwhile",
+    ),
+    (
+        "dead-letter waiters share the main queue's wake-up channel",
+        "pqs/queue.py",
+        "self._dead_wakeup = threading.Condition(self._lock)",
+        "self._dead_wakeup = self._wakeup",
+        "tests/test_concurrency.py::test_a_main_waiter_is_not_starved_of_its_wake_up_by_a_dead_letter_worker",
+    ),
+    (
+        "held dead letters count toward max_dead_letters",
+        "pqs/queue.py",
+        "while self._ready_count[_DEAD_LINE] > self._config.max_dead_letters:",
+        "while len(self._dead) > self._config.max_dead_letters:",
+        "tests/test_delivery.py::test_a_new_failure_drops_the_oldest_waiting_letter_not_the_held_one",
+    ),
 ]
 
 
