@@ -334,3 +334,178 @@ def test_a_waiter_that_gives_up_early_does_not_hide_the_lease_deadline_from_the_
     when = {attempt: t for t, attempt in got if attempt is not None}
     assert {1, 2} <= set(when)
     assert 0.4 < when[2] - when[1] < 3.0  # the bug made it about 4.9 s
+
+
+# ----- dead-letter workers: their own wake-up channel, the same lease rules -----
+
+
+def make_dead_letter(q, payload="job"):
+    """Enqueue, take and nack one message on a queue with max_redeliveries=0, so it is dead-lettered now."""
+    mid = q.enqueue(payload)
+    d = q.dequeue()
+    assert q.nack(d.message_id, d.receipt) == "dead_lettered"
+    return mid
+
+
+def test_a_dead_letter_worker_wakes_when_a_main_lease_running_out_makes_a_dead_letter():
+    # The worker waits with no lease anywhere, so it can't know a deadline. A main consumer then takes
+    # a message and never acks it; its lease is the new earliest deadline and must wake the worker too.
+    q = Queue("jobs", QueueConfig(visibility_timeout=0.3, max_redeliveries=0))
+    got = []
+
+    def work():
+        start = time.monotonic()
+        d = q.dequeue_dead_letter(wait_seconds=5)
+        got.append((d, time.monotonic() - start))
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    time.sleep(0.1)
+    q.enqueue("job")
+    taken = q.dequeue()  # never acked
+    worker.join(JOIN_LIMIT)
+    d, waited = got[0]
+    assert (d.message_id, d.reason) == (taken.message_id, "timeout")
+    assert 0.3 < waited < 3.0  # without the wake-up it sleeps the whole 5 s
+
+
+def test_a_dead_letter_worker_wakes_when_a_nack_dead_letters_a_message():
+    q = Queue("jobs", QueueConfig(visibility_timeout=60, max_redeliveries=0))
+    got = []
+
+    def work():
+        start = time.monotonic()
+        d = q.dequeue_dead_letter(wait_seconds=5)
+        got.append((d.payload, time.monotonic() - start))
+
+    def fail():
+        time.sleep(0.1)
+        make_dead_letter(q, "poison")
+
+    run_all([work, fail])
+    payload, waited = got[0]
+    assert payload == "poison" and 0.05 < waited < 3.0
+
+
+def test_a_waiting_dead_letter_worker_gets_a_letter_another_worker_nacks():
+    q = Queue("jobs", QueueConfig(visibility_timeout=60, max_redeliveries=0))  # the lease is far away: only the nack can wake
+    mid = make_dead_letter(q)
+    first = q.dequeue_dead_letter()
+    got = []
+
+    def work():
+        start = time.monotonic()
+        d = q.dequeue_dead_letter(wait_seconds=5)
+        got.append((d.message_id, time.monotonic() - start))
+
+    def give_back():
+        time.sleep(0.1)
+        q.nack_dead_letter(mid, first.receipt)
+
+    run_all([work, give_back])
+    message_id, waited = got[0]
+    assert message_id == mid and 0.05 < waited < 3.0
+
+
+def test_second_dead_letter_worker_gets_the_letter_when_the_first_ones_lease_runs_out():
+    q = Queue("jobs", QueueConfig(visibility_timeout=0.3, max_redeliveries=0))
+    got = []
+    lock = threading.Lock()
+
+    def work():
+        d = q.dequeue_dead_letter(wait_seconds=5)  # takes the letter and never acks it
+        with lock:
+            got.append(time.monotonic())
+
+    def fail():
+        time.sleep(0.1)
+        q.enqueue("job")
+        d = q.dequeue()
+        q.nack(d.message_id, d.receipt)
+
+    run_all([work, work, fail])
+    t1, t2 = sorted(got)
+    assert 0.25 < t2 - t1 < 3.0  # both slept before any lease existed; the second must wake at the deadline
+
+
+def test_a_main_waiter_is_not_starved_of_its_wake_up_by_a_dead_letter_worker():
+    # The dead-letter worker starts waiting first. On a shared condition, the enqueue's single notify()
+    # would wake it (first in line), it would find nothing in its line and sleep again, and the main
+    # consumer would sleep its whole wait.
+    q = Queue("jobs")
+    got = []
+
+    def work():
+        q.dequeue_dead_letter(wait_seconds=2)
+
+    def consume():
+        time.sleep(0.1)
+        start = time.monotonic()
+        d = q.dequeue(wait_seconds=5)
+        got.append((d.payload, time.monotonic() - start))
+
+    def produce():
+        time.sleep(0.3)
+        q.enqueue("hello")
+
+    run_all([work, consume, produce])
+    payload, waited = got[0]
+    assert payload == "hello" and waited < 1.5  # a swallowed wake-up sleeps the whole 5 s
+
+
+def test_every_message_is_acked_once_from_the_main_queue_or_from_the_dead_letter_line():
+    # Main consumers crash (20%) and nack (10%) under 50 ms leases with one redelivery, so many messages
+    # are dead-lettered. Dead-letter workers crash and nack too, under the same short leases. Nothing is
+    # dropped (max_dead_letters is high), so in the end every message must be acked exactly once, on one side.
+    q = Queue("jobs", QueueConfig(visibility_timeout=0.05, max_redeliveries=1))
+    total = 1000
+    ids, acked, consumed = [], [], []
+    lock = threading.Lock()
+    done = threading.Event()
+
+    def produce(p):
+        mine = [q.enqueue(f"{p}-{i}", random.choice(list(Priority))) for i in range(total // 4)]
+        with lock:
+            ids.extend(mine)
+
+    def worker(seed, take, ack, nack, into):
+        rng = random.Random(seed)
+        while not done.is_set():
+            d = take(wait_seconds=0.05)
+            if d is None:
+                continue
+            roll = rng.random()
+            if roll < 0.2:
+                continue  # crash: never ack; the lease will run out
+            try:
+                if roll < 0.3:
+                    nack(d.message_id, d.receipt)
+                else:
+                    ack(d.message_id, d.receipt)
+                    with lock:
+                        into.append(d.message_id)
+            except LeaseExpired:
+                pass  # too slow: the message is back in its line, or someone else holds it
+
+    def watch():
+        give_up = time.monotonic() + JOIN_LIMIT - 5
+        while time.monotonic() < give_up:
+            q.check_invariants()
+            q.dead_letters(limit=total)
+            m = q.metrics()
+            if sum(m.acked_total.values()) + m.dead_letters_consumed_total == total:
+                break
+            time.sleep(0.01)
+        done.set()
+
+    main = [lambda s=s: worker(s, q.dequeue, q.ack, q.nack, acked) for s in range(4)]
+    dead = [lambda s=s: worker(100 + s, q.dequeue_dead_letter, q.ack_dead_letter, q.nack_dead_letter, consumed) for s in range(3)]
+    run_all([lambda p=p: produce(p) for p in range(4)] + main + dead + [watch])
+    assert len(acked) == len(set(acked)) and len(consumed) == len(set(consumed)), "a message was acked twice"
+    assert not set(acked) & set(consumed), "a message was acked from both lines"
+    assert set(acked) | set(consumed) == set(ids), "a message was lost"
+    m = q.metrics()
+    assert (sum(m.ready.values()), m.in_flight, m.dead_letters, m.dead_letters_in_flight) == (0, 0, 0, 0)
+    assert (m.dead_lettered_total, m.dead_letters_consumed_total, m.dead_letters_dropped_total) == (len(consumed), len(consumed), 0)
+    assert consumed, "no message reached the dead-letter line, so the test checked nothing there"
+    q.check_invariants()
