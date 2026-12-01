@@ -174,11 +174,11 @@ stateDiagram-v2
 - **One lock per queue.** A dequeue changes the ready heaps, the lease heap and several counters together, and one lock keeps them consistent with little code to reason about. Different queues never share a lock. The service's own lock covers only creating and finding queues.
 - **Why not finer locks.** The global interpreter lock in standard CPython caps a single queue anyway. Measured with `bench/measure.py` (Python 3.14, Apple silicon, no HTTP): about 150,000 enqueue→dequeue→ack cycles per second on one thread, and about 75,000 messages per second with 4 producers and 4 consumers on one queue. Splitting the lock would add risk without adding throughput here. The real way to scale is more queues, or partitions (see below).
 - **No background threads.** Every public method starts with `_housekeep(now)`, which returns expired leases to the line, dead-letters or expires what is due, and compacts heaps. State is therefore correct whenever anyone looks at it, including a metrics scrape on an idle queue. Tests can drive time with a fake clock. Clearing a large burst takes real time, so a new lease or TTL is timed from a second clock reading taken after the cleanup.
-- **Long-poll dequeue** waits on a condition variable and is woken by enqueues and requeues. With no background thread to wake it when a lease runs out, the rule is: no waiter sleeps past the earliest live lease deadline. Each waiter caps its sleep at that deadline, and a new lease that becomes the earliest wakes every waiter. An earlier version woke one waiter, and an AI review showed the deadline was lost if that waiter gave up first.
+- **Long-poll dequeue** waits on a condition variable and is woken by enqueues and requeues. With no background thread to wake it when a lease runs out, the rule is: no waiter sleeps past the earliest live lease deadline. Each waiter caps its sleep at that deadline, and a new lease that becomes the earliest wakes every waiter. Waking only one waiter would lose the deadline if that waiter gave up first.
 - **Dead-letter workers wait on a second condition variable on the same lock.** One `notify()` from an enqueue could otherwise wake a dead-letter worker, which would find nothing in its line and sleep again while a main consumer slept on. Dequeue and `dequeue_dead_letter` run the same loop, with the line and the condition as arguments. Both kinds of lease share one heap, and a new earliest lease of either kind wakes the waiters on both conditions, because a main lease running out can make a dead letter. A worker waiting at the held limit is woken by `ack_dead_letter`, by a held letter coming back (requeued or dropped, after a nack or a lease running out), and by `configure` raising the cap.
 - **Over HTTP**, a long poll waits in 0.25 s slices and stops if the client hung up, so a client that gave up isn't handed the next message.
 - **Ids are made outside the lock.** `uuid4` makes a system call, so it is kept out of the critical section.
-- **Why consumers long-poll instead of spinning.** In an early prototype, consumers spinning on an empty queue made producers 400× slower. Each producer had to wait a full interpreter switch interval to get the interpreter lock back after its system call. In this code the cost is smaller (about 75,000 down to between 45,000 and 65,000 messages/s in `bench/measure.py`, varying from run to run), because every dequeue call itself makes a system call and so hands the interpreter lock back. The cost of spinning depends on details like that, and it burns CPU either way, so dequeue can block and the consumer stubs use it.
+- **Why consumers long-poll instead of spinning.** Consumers that spin on an empty queue compete with producers for the interpreter lock. Here that costs throughput (about 75,000 down to between 45,000 and 65,000 messages/s in `bench/measure.py`, varying from run to run) and burns CPU the whole time, so dequeue can block and the consumer stubs use it.
 
 ### Delivery guarantee
 
@@ -365,17 +365,18 @@ For rates, a day is about 100,000 seconds. So 1 million messages a day is only a
 
 ## How I used AI
 
-I used Claude Code throughout. AI wrote most of the code, so the effort went into making its output checkable, not into prompting:
+I used Claude Code throughout. AI wrote most of the code, so my effort went into keeping the work on the assignment and making the output checkable, not into prompting.
 
-- **Before building:** the problem was sized with back-of-envelope sums, and CPython's limits were measured on a prototype. The prototype showed spinning consumers collapsing throughput, which shaped the long-poll design. The figures quoted here were re-measured on the final code (`bench/measure.py`).
-- **Assumptions first:** the points the brief leaves open are written as explicit assumptions above, each tied to the one function where it changes.
+- **Keeping it on the assignment:**
+  - I worked from the brief's own wording. Each operation it asks for is a row in the API table, each metric it names is a row in the metrics table under the brief's name for it, and each of the four hard cases it names has its own tests (see Testing).
+  - Where the brief leaves a point open, the choice is not buried in the code. Each one is a numbered assumption above, tied to the one function that changes if the rule changes.
+  - I asked about the two open points that could change the design. The answers were that strict priority is expected and that the dead-letter queue should be consumable. The first was already the rule. The second was not, so dead-letter workers were added to match it (assumptions 1 and 9).
+  - What the brief does not ask for is not built. Lease extension, batch dequeue, replaying dead letters and durability are described under Extending it and Scaling, with where each would go, and left out of the code.
+  - Before finishing, I checked the code and this README against the brief line by line.
 - **Checking the code:**
   - a reference model that shares no code with the queue, run over 300 random seeds
   - planted bugs, to show the tests catch them (`tools/planted_bugs.py`)
-  - concurrency tests with time limits
+  - concurrency tests with time limits, and the full suite run 50 times in a row
   - four AI reviews, two of them run in sessions separate from the one that built the code (`REVIEWS.md`)
-- **Where AI was wrong, and how it was caught:**
-  - Two timing bugs passed every test, because a fake clock doesn't move inside a call. The two AI reviews run in separate sessions found both: a lease timed from before a slow cleanup, and a waiting consumer that slept past a lease deadline.
-  - An early design note put a timed-out message back at the front of a FIFO list, which breaks ordering. An AI review caught it with the A, B, C example above, and it is why each priority is a heap.
-  - The first README quoted throughput figures from the prototype, not from this code. They were re-measured.
-  - The first README said lease deadlines in a log would survive a restart, which a monotonic clock can't do. The second AI review caught it.
+  - every performance figure in this README measured on this code (`bench/measure.py`, `bench/http_latency.py`)
+- **Where AI was wrong, and how it was caught:** two timing bugs passed every test, because a fake clock doesn't move inside a call. The two AI reviews run in separate sessions found both: a lease timed from before a slow cleanup, and a waiting consumer that slept past a lease deadline. Both are fixed, and both are now planted bugs the suite must catch.
