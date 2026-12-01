@@ -4,7 +4,8 @@
 
 Consumers sometimes crash (take a message and never ack) or nack it. Leases are short, so
 messages are redelivered while other consumers still work. At the end every message must be
-acked or dead-lettered, never both and never neither. Exits 1 if that fails.
+acked or dead-lettered, never both and never neither. Then a worker drains the dead-letter line
+through dequeue and ack, and every dead letter must come out exactly once. Exits 1 if either fails.
 """
 
 from __future__ import annotations
@@ -104,9 +105,25 @@ def main() -> int:
             print(f"  {name:6s}: {len(values):5d} acked, average attempts {sum(values) / len(values):.2f}")
     for name, ok in checks.items():
         print(f"  [{'ok' if ok else 'FAIL'}] {name}")
+
+    # Last step: a worker consumes the dead-letter line with the same contract (dequeue, then ack with the receipt).
+    drained: list[str] = []
+    while (letter := service.dequeue_dead_letter("jobs")) is not None:
+        service.ack_dead_letter("jobs", letter.message_id, letter.receipt)
+        drained.append(letter.message_id)
+    m = service.metrics("jobs")
+    drain_checks = {
+        "every dead letter consumed exactly once": len(drained) == len(set(drained)) and set(drained) == dead,
+        "dead-letter store empty, consumed counted": m.dead_letters == 0 and m.dead_letters_consumed_total == len(dead),
+    }
+    service.queue("jobs").check_invariants()
+    print(f"  drained the dead-letter line: {len(drained)} letters acked")
+    for name, ok in drain_checks.items():
+        print(f"  [{'ok' if ok else 'FAIL'}] {name}")
     print("\nPrometheus sample:")
-    print("\n".join(line for line in service.prometheus().splitlines() if line.startswith(("pq_messages_ready", "pq_dead_lettered_total", "pq_redelivered_total"))))
-    return 0 if all(checks.values()) else 1
+    prefixes = ("pq_messages_ready", "pq_dead_lettered_total", "pq_redelivered_total", "pq_dead_letters_consumed_total")
+    print("\n".join(line for line in service.prometheus().splitlines() if line.startswith(prefixes)))
+    return 0 if all(checks.values()) and all(drain_checks.values()) else 1
 
 
 if __name__ == "__main__":
