@@ -28,7 +28,7 @@ flowchart LR
 | Locking | One lock per queue | No parallel work inside one queue | A dequeue changes several structures together. Measured at about 75,000 messages/s with 8 threads, and the interpreter lock caps one queue anyway. |
 | Timeouts | No background threads. Every call first applies the timeouts that are due | One call can pay for a burst (about 120 ms for 100,000 timeouts at once) | State is exact whenever anyone looks, and tests run on a fake clock. |
 | Acknowledge | By message id plus the receipt of that delivery, both required | Consumers must keep the receipt until they ack | The id alone can't tell two deliveries of one message apart, so a late ack could remove a message another consumer is working on. |
-| Limits | A queue is capped by message count and by payload bytes, and refuses new messages when full. A full dead-letter line drops its oldest waiting letter, and workers hold at most as many dead letters as may wait | Producers must handle a refusal, old dead letters can be lost, and a dead-letter worker can be told there is nothing to take | Memory stays bounded, and every refusal and drop is counted. |
+| Limits | A queue is capped by message count and by payload bytes, and refuses new messages when full. A full dead-letter line drops its oldest waiting letter, and workers can hold at most `max_dead_letters` letters at once | Producers must handle a refusal, old dead letters can be lost, and a dead-letter worker can be told there is nothing to take | Memory stays bounded, and every refusal and drop is counted. |
 | Metrics | Counters updated on every change | A little bookkeeping on each operation | Reading metrics never scans the queue. |
 
 Each decision is explained below, with the assumptions behind it.
@@ -46,6 +46,7 @@ python3 -m tools.planted_bugs      # plants 28 bugs one at a time; each must be 
 python3 -m pqs --port 8080         # HTTP service
 python3 -m stubs.producer --count 500 --visibility-timeout 1     # in another terminal
 python3 -m stubs.consumer --crash 0.1                            # drops 10% of deliveries, which come back after 1 s
+python3 -m stubs.consumer --dead-letters                         # takes and acks dead letters the same way (none unless a message failed 6 times)
 curl -s localhost:8080/metrics
 ```
 
@@ -69,7 +70,7 @@ A `Delivery` carries `message_id`, `payload`, `priority`, `receipt` (identifies 
 
 A `DeadLetterDelivery` carries `message_id`, `payload`, `priority`, `attempts` (deliveries in the main queue, fixed when it was dead-lettered), `reason` (`"timeout"` or `"nack"`) and `receipt`. The list from `dead_letters` has the same fields without the receipt, and taking it changes nothing.
 
-Errors map to HTTP as follows: bad input is 400, a payload that is too large is 413, an unknown queue or message is 404, a duplicate queue or an expired lease is 409, and a full queue or too many queues is 429. A request body needs exactly one `Content-Length`, made of digits only; any `Transfer-Encoding` gets 411. A request refused without its body being read still gets its answer before the connection closes.
+Errors map to HTTP as follows: bad input is 400, a payload that is too large is 413, an unknown queue or message is 404, a duplicate queue, an expired lease or a stale receipt is 409, and a full queue or too many queues is 429. A request body needs exactly one `Content-Length`, made of digits only; any `Transfer-Encoding` gets 411. A request refused without its body being read still gets its answer before the connection closes.
 
 ## Assumptions
 
@@ -290,7 +291,7 @@ How the suite is built:
 - **HTTP** (`test_http.py`): a real server on a free port; routes, status codes, bad JSON and oversized bodies. One table test sends hostile values (a 1,000-digit number, infinity, NaN, deep nesting and others) to every numeric field on every route and requires a 4xx answer with no traceback in the server log. Raw-socket tests cover duplicate and malformed `Content-Length` headers and uploads that are refused part-way.
 - **Repeats:** the full suite was run 50 times in a row to catch flaky timing, with no failures: `for i in $(seq 50); do python3 -m pytest || break; done`.
 - **On every push:** GitHub runs the tests and the demo on Python 3.11 and 3.14 (`.github/workflows/tests.yml`).
-- **Reviews.** The code went through four AI review rounds: a separate reviewer given only the brief and the code, a review against the brief's grading points, and two outside reviews run apart from the build session. [REVIEWS.md](REVIEWS.md) lists every finding with its fix and the test that now covers it. The two most serious were timing bugs the suite had missed:
+- **Reviews.** The code went through four AI reviews: a separate reviewer given only the brief and the code, a review against the brief's grading points, and two outside reviews run apart from the build session. [REVIEWS.md](REVIEWS.md) lists every finding with its fix and the test that now covers it. Consuming dead letters was added after those reviews; the one gap found in it since is listed there too. The two most serious were timing bugs the suite had missed:
   - a new lease was timed from before a slow cleanup, so with a short visibility timeout an immediate ack could be refused
   - a waiting consumer could sleep past a lease deadline when the one waiter that knew about it gave up first
 

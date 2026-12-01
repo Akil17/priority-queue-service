@@ -1,6 +1,6 @@
 # Review record
 
-The code went through four AI review rounds. This file lists what each round found, what changed, and the test that now covers it. Test names are in `tests/`; commits are short hashes in this repo.
+The code went through four AI reviews, in three rounds. This file lists what each round found, what changed, and the test that now covers it. Test names are in `tests/`; commits are short hashes in this repo.
 
 No round found a message lost or corrupted. The two most serious findings were timing bugs in round 3.
 
@@ -68,6 +68,14 @@ I reproduced the two timing bugs and every HTTP finding below before fixing them
 | "Nothing in the metrics path scans the queue" was too strong | Reworded: a read applies due timeouts and drops dead heap entries, each paid once per message | README, Metrics |
 | The earlier review claims had no record a reader could check | This file | |
 | The durability section did not say when a reply is sent | A reply waits for the flush and, once replicated, for a majority of copies; dequeue included | README, Durability |
+
+## After round 3: consuming dead letters
+
+Dead-letter workers (`dequeue_dead_letter`, `ack_dead_letter`, `nack_dead_letter`) were added after the rounds above, so those reviews did not cover them. A review inside the build session found one gap.
+
+| Finding | Fix | Test |
+|---|---|---|
+| Nothing limited how many dead letters workers could hold. With `max_dead_letters` at 2, a worker that took letters and never acked them held 50, and none were dropped | Workers hold at most `max_dead_letters` letters at once; at that limit a take returns nothing (`62b61b9`) | `test_a_worker_that_takes_dead_letters_and_never_acks_holds_at_most_the_cap` |
 
 ## What the tests could not see
 
