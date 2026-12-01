@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from pqs import InvalidArgument, LeaseExpired, MessageNotFound, PayloadTooLarge, QueueConfig, QueueFull, StaleReceipt
+from pqs import DeadLetter, InvalidArgument, LeaseExpired, MessageNotFound, PayloadTooLarge, Priority, QueueConfig, QueueFull, StaleReceipt
 from pqs.models import MAX_PAYLOAD_BYTES
 
 # ----- visibility timeout -----
@@ -534,3 +534,283 @@ def test_a_ttl_is_timed_from_after_housekeeping(make_queue, clock):
     m = q.metrics()
     assert (m.ready["MEDIUM"], m.expired_total, m.oldest_ready_age_seconds) == (1, 0, 7)  # still there, enqueued at 1005
     assert q.dequeue().payload == "job"
+
+
+# ----- consuming dead letters: the same contract as the main queue, on a line of their own -----
+
+
+def dead_letter(q, payload, priority="MEDIUM", **enqueue_args):
+    """Enqueue, take and nack one message on a queue with max_redeliveries=0, so it is dead-lettered now."""
+    mid = q.enqueue(payload, priority, **enqueue_args)
+    d = q.dequeue()
+    assert d.message_id == mid and q.nack(mid, d.receipt) == "dead_lettered"
+    return mid
+
+
+def test_a_dead_letter_is_delivered_acked_and_counted_as_consumed(make_queue):
+    q = make_queue(max_redeliveries=0)
+    assert q.dequeue_dead_letter() is None
+    mid = dead_letter(q, b"\x00raw", "HIGH")
+    d = q.dequeue_dead_letter()
+    assert (d.message_id, d.payload, d.priority, d.attempts, d.reason) == (mid, b"\x00raw", Priority.HIGH, 1, "nack")
+    assert isinstance(d, DeadLetter) and d.receipt
+    m = q.metrics()
+    assert (m.dead_letters, m.dead_letters_in_flight, m.dead_letters_consumed_total) == (1, 1, 0)
+    q.ack_dead_letter(mid, d.receipt)
+    assert q.dequeue_dead_letter() is None and q.dead_letters() == []
+    m = q.metrics()
+    assert (m.dead_letters, m.dead_letters_in_flight, m.dead_letters_consumed_total, m.dead_lettered_total) == (0, 0, 1, 1)
+    assert (m.in_flight, m.acked_total["HIGH"], m.ack_rate_per_second) == (0, 0, 0.0)  # the main queue's counts are untouched
+
+
+def test_dead_letters_come_out_in_the_order_they_were_dead_lettered_whatever_their_priority(make_queue):
+    q = make_queue(max_redeliveries=0)
+    q.enqueue("low", "LOW")
+    low = q.dequeue()
+    q.enqueue("high", "HIGH")
+    q.nack(low.message_id, low.receipt)  # LOW is dead-lettered first
+    high = q.dequeue()
+    q.nack(high.message_id, high.receipt)
+    first, second = q.dequeue_dead_letter(), q.dequeue_dead_letter()
+    assert [(first.payload, first.priority), (second.payload, second.priority)] == [("low", Priority.LOW), ("high", Priority.HIGH)]
+
+
+@pytest.mark.parametrize("how", ["timeout", "nack"])
+def test_a_failed_dead_letter_delivery_keeps_its_place_in_line(make_queue, clock, how):
+    q = make_queue(visibility_timeout=10, max_redeliveries=0)
+    a, b = dead_letter(q, "a"), dead_letter(q, "b")
+    d = q.dequeue_dead_letter()
+    assert d.message_id == a
+    if how == "nack":
+        assert q.nack_dead_letter(a, d.receipt) == "requeued"
+    else:
+        clock.advance(10)
+    assert [q.dequeue_dead_letter().message_id, q.dequeue_dead_letter().message_id] == [a, b]
+
+
+def test_a_dead_letter_is_hidden_until_its_lease_runs_out(make_queue, clock):
+    q = make_queue(visibility_timeout=30, max_redeliveries=0)
+    mid = dead_letter(q, "job")
+    first = q.dequeue_dead_letter()
+    clock.advance(29.999)
+    assert q.dequeue_dead_letter() is None
+    clock.advance(0.001)  # exactly at the deadline counts as run out
+    with pytest.raises(LeaseExpired):
+        q.ack_dead_letter(mid, first.receipt)
+    again = q.dequeue_dead_letter()
+    assert (again.message_id, again.attempts) == (mid, 1)  # attempts counts main-queue deliveries, frozen at the move
+    assert again.receipt != first.receipt
+    with pytest.raises(StaleReceipt):
+        q.ack_dead_letter(mid, first.receipt)
+    q.ack_dead_letter(mid, again.receipt)
+
+
+def test_a_dead_letter_has_no_retry_limit(make_queue, clock):
+    q = make_queue(visibility_timeout=10, max_redeliveries=0)
+    mid = dead_letter(q, "job")
+    for i in range(10):
+        d = q.dequeue_dead_letter()
+        assert (d.message_id, d.attempts, d.reason) == (mid, 1, "nack")
+        if i % 2:
+            assert q.nack_dead_letter(mid, d.receipt) == "requeued"
+        else:
+            clock.advance(10)
+    m = q.metrics()
+    assert (m.dead_letters, m.dead_lettered_total, m.redelivered_total) == (1, 1, {"timeout": 0, "nack": 0})
+    assert [x.attempts for x in q.dead_letters()] == [1]
+
+
+@pytest.mark.parametrize("how", ["timeout", "nack"])
+def test_a_dead_letter_past_its_ttl_is_not_expired(make_queue, clock, how):
+    q = make_queue(visibility_timeout=10, max_redeliveries=0)
+    mid = dead_letter(q, "job", ttl_seconds=5)
+    clock.advance(20)  # the TTL passed while it waited in the dead-letter line
+    d = q.dequeue_dead_letter()
+    assert d.message_id == mid
+    if how == "nack":
+        assert q.nack_dead_letter(mid, d.receipt) == "requeued"
+    else:
+        clock.advance(10)  # the TTL also passed before this delivery failed
+    m = q.metrics()
+    assert (m.expired_total, m.dead_letters, m.dead_letters_in_flight) == (0, 1, 0)
+    assert q.dequeue_dead_letter().message_id == mid
+
+
+def test_a_dead_letter_lease_uses_the_current_visibility_timeout(make_queue, clock):
+    q = make_queue(visibility_timeout=10, max_redeliveries=0)
+    mid = dead_letter(q, "job")
+    q.configure(visibility_timeout=100)
+    d = q.dequeue_dead_letter()
+    clock.advance(99)
+    q.ack_dead_letter(mid, d.receipt)
+
+
+def test_a_dead_letter_lease_is_timed_from_after_housekeeping(make_queue, clock):
+    q = make_queue(visibility_timeout=10, max_redeliveries=0)
+    mid = dead_letter(q, "job")  # at 1000
+    clock.pass_after_next_reading(5)
+    d = q.dequeue_dead_letter()  # read at 1000, leased at 1005
+    clock.advance(7)  # 1012: past 1000 + 10, before 1005 + 10
+    q.ack_dead_letter(mid, d.receipt)
+
+
+def test_an_old_main_lease_does_not_time_out_the_held_dead_letter(make_queue, clock):
+    # The message is nacked into the dead-letter line under a main lease that ends at 1010. Its entry is
+    # still in the lease heap. A worker takes the letter at 1005 (lease to 1015): at 1010 nothing may happen.
+    q = make_queue(visibility_timeout=10, max_redeliveries=0)
+    mid = dead_letter(q, "job")
+    clock.advance(5)
+    d = q.dequeue_dead_letter()
+    clock.advance(5)
+    assert q.metrics().dead_letters_in_flight == 1
+    assert q.dequeue_dead_letter() is None
+    q.ack_dead_letter(mid, d.receipt)
+
+
+def test_a_held_dead_letter_comes_back_though_other_leases_were_made_meanwhile(make_queue, clock):
+    # Making a lease looks at the earliest lease entry; a held dead letter's entry must not be taken for a stale one.
+    q = make_queue(visibility_timeout=10, max_redeliveries=0)
+    mid = dead_letter(q, "letter")
+    q.dequeue_dead_letter()
+    clock.advance(1)
+    q.enqueue("job")
+    q.dequeue()  # a main lease, made while the dead letter's lease is the earliest
+    clock.advance(9)
+    again = q.dequeue_dead_letter()
+    assert again is not None and again.message_id == mid
+
+
+def test_dead_letters_lists_waiting_and_held_letters_and_shows_no_receipt(make_queue):
+    q = make_queue(max_redeliveries=0)
+    a, b = dead_letter(q, "a"), dead_letter(q, "b")
+    held = q.dequeue_dead_letter()
+    listed = q.dead_letters()
+    assert [x.message_id for x in listed] == [a, b]
+    assert all(type(x) is DeadLetter for x in listed) and not any(hasattr(x, "receipt") for x in listed)
+    assert q.dequeue_dead_letter().message_id == b  # listing took nothing
+    q.ack_dead_letter(a, held.receipt)
+    assert [x.message_id for x in q.dead_letters()] == [b]
+
+
+@pytest.mark.parametrize("call", ["ack", "nack"])
+def test_a_main_ack_or_nack_with_a_dead_letter_receipt_is_refused_and_the_letter_stays_held(make_queue, call):
+    q = make_queue(max_redeliveries=0)
+    mid = dead_letter(q, "job")
+    d = q.dequeue_dead_letter()
+    with pytest.raises(LeaseExpired, match="moved to the dead-letter queue"):
+        getattr(q, call)(mid, d.receipt)
+    m = q.metrics()
+    assert (m.dead_letters, m.dead_letters_in_flight, m.in_flight, m.acked_total["MEDIUM"]) == (1, 1, 0, 0)
+    q.ack_dead_letter(mid, d.receipt)  # the worker's hold was untouched
+    with pytest.raises(MessageNotFound):  # consumed: gone, as if acked
+        q.ack(mid, d.receipt)
+    with pytest.raises(MessageNotFound):
+        q.ack_dead_letter(mid, d.receipt)
+
+
+@pytest.mark.parametrize("call", ["ack_dead_letter", "nack_dead_letter"])
+def test_a_dead_letter_ack_or_nack_on_a_live_message_is_refused_and_it_stays_in_flight(make_queue, call):
+    q = make_queue()
+    mid = q.enqueue("job")
+    d = q.dequeue()
+    with pytest.raises(MessageNotFound):
+        getattr(q, call)(mid, d.receipt)
+    m = q.metrics()
+    assert (m.in_flight, m.dead_letters, m.redelivered_total["nack"]) == (1, 0, 0)
+    q.ack(mid, d.receipt)
+
+
+@pytest.mark.parametrize("call", ["ack_dead_letter", "nack_dead_letter"])
+def test_dead_letter_ack_and_nack_rules(make_queue, call):
+    q = make_queue(max_redeliveries=0)
+    settle = getattr(q, call)
+    with pytest.raises(MessageNotFound):
+        settle("nope", "any-receipt")
+    mid = dead_letter(q, "job")
+    with pytest.raises(LeaseExpired):  # waiting, not held
+        settle(mid, "any-receipt")
+    d = q.dequeue_dead_letter()
+    with pytest.raises(StaleReceipt):
+        settle(mid, "not-the-receipt")
+    for receipt in (None, "", 7, b"abc"):
+        with pytest.raises(InvalidArgument, match="receipt is required"):
+            settle(mid, receipt)
+    assert q.metrics().dead_letters_in_flight == 1  # none of the refusals changed anything
+    settle(mid, d.receipt)
+
+
+@pytest.mark.parametrize("wait", [-1, 20.5, math.nan, "1"])
+def test_bad_wait_on_dequeue_dead_letter_is_rejected(make_queue, wait):
+    with pytest.raises(InvalidArgument):
+        make_queue().dequeue_dead_letter(wait_seconds=wait)
+
+
+# ----- a full dead-letter line: only waiting letters count, and held ones are never dropped -----
+
+
+def test_a_new_failure_drops_the_oldest_waiting_letter_not_the_held_one(make_queue):
+    q = make_queue(max_redeliveries=0, max_dead_letters=2)
+    a, b, c = (dead_letter(q, x) for x in "abc")  # a is dropped: 2 may wait
+    assert [x.message_id for x in q.dead_letters()] == [b, c]
+    held = q.dequeue_dead_letter()  # b; only c waits now
+    d = dead_letter(q, "d")
+    e = dead_letter(q, "e")  # c, d, e would wait: c is dropped, b stays held
+    assert [x.message_id for x in q.dead_letters()] == [b, d, e]  # the store holds 3: the cap counts waiting letters only
+    m = q.metrics()
+    assert (m.dead_letters, m.dead_letters_in_flight, m.dead_letters_dropped_total) == (3, 1, 2)
+    q.ack_dead_letter(held.message_id, held.receipt)
+    assert q.metrics().dead_letters_consumed_total == 1
+    for gone in (a, c):  # a dropped letter is gone from both sides
+        with pytest.raises(MessageNotFound):
+            q.ack_dead_letter(gone, "any-receipt")
+        with pytest.raises(MessageNotFound):
+            q.ack(gone, "any-receipt")
+
+
+@pytest.mark.parametrize("how", ["timeout", "nack"])
+def test_a_held_letter_returning_to_a_full_line_drops_the_oldest_waiting_one(make_queue, clock, how):
+    q = make_queue(visibility_timeout=10, max_redeliveries=0, max_dead_letters=2)
+    a, b = dead_letter(q, "a"), dead_letter(q, "b")
+    held_a = q.dequeue_dead_letter()  # leased until 1010
+    clock.advance(5)
+    held_b = q.dequeue_dead_letter()  # leased until 1015
+    if how == "nack":
+        assert q.nack_dead_letter(a, held_a.receipt) == "requeued"
+    else:
+        clock.advance(5)  # a's lease runs out
+    c = dead_letter(q, "c")  # a and c wait: the line is full
+    if how == "nack":
+        assert q.nack_dead_letter(b, held_b.receipt) == "requeued"
+    else:
+        clock.advance(5)  # b's lease runs out
+    assert [x.message_id for x in q.dead_letters()] == [b, c]  # a, b and c would wait: a, the oldest, was dropped
+    m = q.metrics()
+    assert (m.dead_letters, m.dead_letters_in_flight, m.dead_letters_dropped_total) == (2, 0, 1)
+
+
+@pytest.mark.parametrize("how", ["timeout", "nack"])
+def test_a_returning_letter_that_is_the_oldest_waiting_one_is_dropped_itself(make_queue, clock, how):
+    q = make_queue(visibility_timeout=10, max_redeliveries=0, max_dead_letters=2)
+    a, b = dead_letter(q, "a"), dead_letter(q, "b")
+    d = q.dequeue_dead_letter()  # a
+    c = dead_letter(q, "c")  # b and c wait: the line is full
+    if how == "nack":
+        assert q.nack_dead_letter(a, d.receipt) == "dropped"  # a keeps its place, so it is the oldest waiting one
+    else:
+        clock.advance(10)
+    assert [x.message_id for x in q.dead_letters()] == [b, c]
+    m = q.metrics()
+    assert (m.dead_letters, m.dead_letters_in_flight, m.dead_letters_dropped_total) == (2, 0, 1)
+    with pytest.raises(MessageNotFound):
+        q.ack_dead_letter(a, d.receipt)
+
+
+def test_lowering_the_cap_drops_only_waiting_letters(make_queue):
+    q = make_queue(max_redeliveries=0)
+    a, b, c = (dead_letter(q, x) for x in "abc")
+    held = q.dequeue_dead_letter()  # a
+    q.configure(max_dead_letters=1)  # b and c wait: b is dropped, a is held and stays
+    assert [x.message_id for x in q.dead_letters()] == [a, c]
+    assert q.metrics().dead_letters_dropped_total == 1
+    q.ack_dead_letter(a, held.receipt)
+    assert q.dequeue_dead_letter().message_id == c
