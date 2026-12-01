@@ -59,8 +59,8 @@ from .service import QueueService
 
 MAX_BODY_BYTES = 2 * 1024 * 1024  # a JSON-escaped 256 KiB payload fits with room to spare
 _LOG_ESCAPES = {c: f"\\x{c:02x}" for c in [*range(0x20), *range(0x7F, 0xA0)] if c != 0x0A}
-DRAIN_BYTES = 8 * 1024 * 1024  # most of a refused body we read and discard before closing
-DRAIN_SECONDS = 2.0  # longest we spend doing that
+DRAIN_BYTES = 8 * 1024 * 1024  # most of a refused body the server reads and discards before closing
+DRAIN_SECONDS = 2.0  # longest it spends doing that
 POLL_SLICE = 0.25  # seconds; a long poll checks this often whether its client hung up
 
 _STATUS = [  # checked in order, so subclasses come before their parents
@@ -160,12 +160,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.defects:
             self._refuse_body(HTTPStatus.BAD_REQUEST, "a header line is malformed")
         # The stdlib parser also accepts two forms that a proxy in front may read differently, so the raw header
-        # lines are checked here: a folded header (a line starting with a space or tab; RFC 7230 3.2.4 lets us
+        # lines are checked here: a folded header (a line starting with a space or tab; RFC 7230 3.2.4 lets a server
         # refuse it), and a lone CR inside a line, which the parser treats as a line end.
         raw_lines, self.rfile.lines = self.rfile.lines[1:], []  # [1:] skips the request line
         if any(line[:1] in (b" ", b"\t") or b"\r" in line.removesuffix(b"\n").removesuffix(b"\r") for line in raw_lines):
             self._refuse_body(HTTPStatus.BAD_REQUEST, "a header line is folded or contains a lone CR")
-        if "Transfer-Encoding" in self.headers:  # we only understand a plain Content-Length body
+        if "Transfer-Encoding" in self.headers:  # only a plain Content-Length body is understood
             self._refuse_body(HTTPStatus.LENGTH_REQUIRED, "send a Content-Length; Transfer-Encoding is not supported")
         lengths = self.headers.get_all("Content-Length", [])
         # Two different Content-Lengths would let a body be read one way here and another way by a proxy in front.
@@ -292,7 +292,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         if self.close_connection:
-            self.send_header("Connection", "close")  # tell the client we are hanging up
+            self.send_header("Connection", "close")  # tell the client the server is hanging up
         self.end_headers()
         self.wfile.write(data)
 
@@ -305,14 +305,14 @@ class Handler(BaseHTTPRequestHandler):
         """After a refusal: stop sending, then read and throw away what the client is still sending.
 
         Closing a socket that still holds unread data makes the OS reset the connection, and the
-        client can lose our reply (it sees a broken pipe instead of the 413). Both caps are needed,
-        or a client could keep this thread reading for ever. Past a cap we close anyway, so a client
+        client can lose the reply (it sees a broken pipe instead of the 413). Both caps are needed,
+        or a client could keep this thread reading for ever. Past a cap the server closes anyway, so a client
         that sends more than DRAIN_BYTES, or sends slowly, can still get a reset.
         """
         deadline = time.monotonic() + DRAIN_SECONDS
         left = DRAIN_BYTES
         try:
-            self.connection.shutdown(socket.SHUT_WR)  # the client reads our reply, then end-of-stream
+            self.connection.shutdown(socket.SHUT_WR)  # the client reads the reply, then end-of-stream
             while left > 0:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

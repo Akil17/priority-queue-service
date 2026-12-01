@@ -357,7 +357,7 @@ class Queue:
                     return None
                 next_deadline = self._next_lease_deadline()
                 if next_deadline is not None:
-                    # Nothing else wakes us when a lease runs out, so sleep no longer than that.
+                    # Nothing else wakes this waiter when a lease runs out, so sleep no longer than that.
                     remaining = min(remaining, max(next_deadline - now, 0.001))
                 wakeup.wait(remaining)
 
@@ -369,7 +369,7 @@ class Queue:
             deadline, _, delivery, message_id = heapq.heappop(self._leases)
             msg = self._leased(message_id, delivery)
             if msg is not None:
-                # The failure happened at the deadline, so the outcome doesn't depend on when we look.
+                # The failure happened at the deadline, so the outcome doesn't depend on when anyone looks.
                 self._fail(msg, deadline, "timeout")
         while self._expiry and self._expiry[0][0] <= now:
             _, _, message_id = heapq.heappop(self._expiry)

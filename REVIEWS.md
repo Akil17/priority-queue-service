@@ -4,7 +4,7 @@ The code went through four AI reviews, in three rounds. This file lists what eac
 
 No round found a message lost or corrupted. The two most serious findings were timing bugs in round 3.
 
-## Round 1: a separate reviewer, given only the brief and the code
+## Round 1: a separate AI reviewer, given only the brief and the code
 
 Fixed in commit `42d01fa`.
 
@@ -17,7 +17,7 @@ Fixed in commit `42d01fa`.
 | A chunked body broke the connection | Refused with 411 | `test_chunked_body_is_refused_and_the_connection_closed` |
 | A client that gave up mid-wait was still handed the next message | A long poll waits in slices and stops when the client has hung up | `test_a_client_that_hangs_up_mid_wait_is_not_given_a_message` |
 
-## Round 2: a review against the brief's grading points
+## Round 2: an AI review against the brief's grading points
 
 It found nothing wrong in the queue logic. It found gaps around it. Fixed in commits `7814ed4`, `ff59341` and `4478c94`.
 
@@ -29,7 +29,7 @@ It found nothing wrong in the queue logic. It found gaps around it. Fixed in com
 | Choices made but not listed as assumptions | README, assumptions 7 to 9 | README |
 | "Planted bugs" and "repeat runs" could not be checked by a reader | `tools/planted_bugs.py` and a test workflow on every push | `python3 -m tools.planted_bugs` |
 
-## Round 3: two outside reviews, run apart from the build session
+## Round 3: two outside AI reviews, run apart from the build session
 
 I reproduced the two timing bugs and every HTTP finding below before fixing them. The limits (bytes, payload ceiling, number of queues), the test gaps and the wording points I accepted on reading the code. One finding I could not reproduce, and it is marked.
 
@@ -60,7 +60,7 @@ I reproduced the two timing bugs and every HTTP finding below before fixing them
 
 | Finding | Fix | Test or place |
 |---|---|---|
-| The chunked-body test failed in about 2 of 26 full runs. Accepted from the reviewer's report; I could not reproduce it | Same fix as the refused-body row above, which removes the race | `test_a_big_chunked_body_still_gets_its_411` |
+| The chunked-body test failed in about 2 of 26 full runs. Accepted from the AI reviewer's report; I could not reproduce it | Same fix as the refused-body row above, which removes the race | `test_a_big_chunked_body_still_gets_its_411` |
 | No settings change in the random runs, and none under concurrency | Both added (`fc18b2d`) | `test_queue_matches_the_model`, `test_changing_settings_while_everything_runs_never_loses_or_double_settles_a_message` |
 | The planted-bug script counted any failing test as a catch | Each bug names the test that must catch it (`1925754`) | `python3 -m tools.planted_bugs` |
 | Memory-test thresholds were loose | Exact bounds with their derivation | `tests/test_memory.py` |
@@ -71,7 +71,7 @@ I reproduced the two timing bugs and every HTTP finding below before fixing them
 
 ## After round 3: consuming dead letters
 
-Dead-letter workers (`dequeue_dead_letter`, `ack_dead_letter`, `nack_dead_letter`) were added after the rounds above, so those reviews did not cover them. A review inside the build session found one gap.
+Dead-letter workers (`dequeue_dead_letter`, `ack_dead_letter`, `nack_dead_letter`) were added after the rounds above, so those reviews did not cover them. An AI review inside the build session found one gap.
 
 | Finding | Fix | Test |
 |---|---|---|

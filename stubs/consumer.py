@@ -54,7 +54,7 @@ def main() -> None:
                 if status == 200:
                     stats["acked"] += 1
                     stats[f"acked {d['priority']}"] += 1
-                else:  # e.g. 409 LeaseExpired: we were slower than the visibility timeout
+                else:  # e.g. 409 LeaseExpired: this worker was slower than the visibility timeout
                     stats[f"ack refused ({resp and resp.get('error')})"] += 1
 
     threads = [threading.Thread(target=work, args=(k,)) for k in range(args.workers)]

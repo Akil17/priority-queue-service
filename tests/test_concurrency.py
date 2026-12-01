@@ -123,7 +123,7 @@ def test_crashing_consumers_never_lose_or_double_settle_a_message():
                     with lock:
                         acked.append(d.message_id)
             except LeaseExpired:
-                pass  # we were too slow; the message is someone else's now
+                pass  # this consumer was too slow; the message is another consumer's now
 
     def watch():
         # Reads metrics and checks the bookkeeping while everything else runs.
@@ -185,7 +185,7 @@ def test_changing_settings_while_everything_runs_never_loses_or_double_settles_a
                     with lock:
                         acked.append(d.message_id)
             except LeaseExpired:
-                pass  # we were too slow; the message is someone else's now
+                pass  # this consumer was too slow; the message is another consumer's now
 
     def reconfigure():
         rng = random.Random(1)
