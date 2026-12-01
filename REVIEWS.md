@@ -1,6 +1,6 @@
 # Review record
 
-The code went through four AI reviews, in three rounds. This file lists what each round found, what changed, and the test that now covers it. Test names are in `tests/`; commits are short hashes in this repo.
+I put the code through four AI reviews, in three rounds. This file lists what each round found, what changed, and the test that now covers it. Test names are in `tests/`; commits are short hashes in this repo.
 
 No round found a message lost or corrupted. The two most serious findings were timing bugs in round 3.
 
@@ -29,7 +29,7 @@ It found nothing wrong in the queue logic. It found gaps around it. Fixed in com
 | Choices made but not listed as assumptions | README, assumptions 7 to 9 | README |
 | "Planted bugs" and "repeat runs" could not be checked by a reader | `tools/planted_bugs.py` and a test workflow on every push | `python3 -m tools.planted_bugs` |
 
-## Round 3: two outside AI reviews, run apart from the build session
+## Round 3: two more AI reviews, which I ran in separate sessions
 
 I reproduced the two timing bugs and every HTTP finding below before fixing them. The limits (bytes, payload ceiling, number of queues), the test gaps and the wording points I accepted on reading the code. One finding I could not reproduce, and it is marked.
 
@@ -71,7 +71,7 @@ I reproduced the two timing bugs and every HTTP finding below before fixing them
 
 ## After round 3: consuming dead letters
 
-Dead-letter workers (`dequeue_dead_letter`, `ack_dead_letter`, `nack_dead_letter`) were added after the rounds above, so those reviews did not cover them. An AI review inside the build session found one gap.
+Dead-letter workers (`dequeue_dead_letter`, `ack_dead_letter`, `nack_dead_letter`) were added after the rounds above, so those reviews did not cover them. An AI review in the session that built them found one gap.
 
 | Finding | Fix | Test |
 |---|---|---|

@@ -258,7 +258,7 @@ How the suite is built:
   - The held limit: a worker waiting at it gets its letter well under a second after a held letter is acked, after a returning letter is dropped, and after the cap is raised. The leases there are 30 s, so the waiter's own wake-up at the lease deadline can't hide a missing one.
   - Every thread joins with a time limit, so a deadlock fails the test instead of hanging the run.
 - **Invariant checker** (`Queue.check_invariants`): runs after every fake-clock test and during the concurrency tests. It checks counts against stored messages, one heap entry per ready message and per waiting dead letter, a lease entry for every in-flight message and held letter, enqueued = ready + in flight + acked + dead + expired, dead = waiting + held + consumed + dropped letters, and no more letters waiting than `max_dead_letters`.
-- **What a fake clock can't see.** On a fake clock no time passes inside a call, so the suite could not see that a lease was timed from before a slow cleanup. An outside AI review found it. The test clock can now jump between two readings inside one call (`FakeClock.pass_after_next_reading`), and two tests use it.
+- **What a fake clock can't see.** On a fake clock no time passes inside a call, so the suite could not see that a lease was timed from before a slow cleanup. One of the AI reviews I ran in a separate session found it. The test clock can now jump between two readings inside one call (`FakeClock.pass_after_next_reading`), and two tests use it.
 - **Do the tests catch bugs?** `tools/planted_bugs.py` plants 28 bugs one at a time, each in a fresh copy of the code, and runs the suite against it. A bug counts as caught only if the test written for it fails, so an unrelated or flaky failure can't hide a bug that survived. All 28 are caught:
   - a redelivered message goes to the back of the line
   - `<` instead of `<=` at the lease deadline
@@ -291,7 +291,7 @@ How the suite is built:
 - **HTTP** (`test_http.py`): a real server on a free port; routes, status codes, bad JSON and oversized bodies. One table test sends hostile values (a 1,000-digit number, infinity, NaN, deep nesting and others) to every numeric field on every route and requires a 4xx answer with no traceback in the server log. Raw-socket tests cover duplicate and malformed `Content-Length` headers and uploads that are refused part-way.
 - **Repeats:** the full suite was run 50 times in a row to catch flaky timing, with no failures: `for i in $(seq 50); do python3 -m pytest || break; done`.
 - **On every push:** GitHub runs the tests and the demo on Python 3.11 and 3.14 (`.github/workflows/tests.yml`).
-- **Reviews.** The code went through four AI reviews: a separate AI reviewer given only the brief and the code, an AI review against the brief's grading points, and two outside AI reviews run apart from the build session. [REVIEWS.md](REVIEWS.md) lists every finding with its fix and the test that now covers it. Consuming dead letters was added after those reviews; the one gap found in it since is listed there too. The two most serious were timing bugs the suite had missed:
+- **Reviews.** I put the code through four AI reviews: a separate AI reviewer given only the brief and the code, an AI review against the brief's grading points, and two more AI reviews that I ran in separate sessions, apart from the one that built the code. [REVIEWS.md](REVIEWS.md) lists every finding with its fix and the test that now covers it. Consuming dead letters was added after those reviews; the one gap found in it since is listed there too. The two most serious were timing bugs the suite had missed:
   - a new lease was timed from before a slow cleanup, so with a short visibility timeout an immediate ack could be refused
   - a waiting consumer could sleep past a lease deadline when the one waiter that knew about it gave up first
 
@@ -373,9 +373,9 @@ I used Claude Code throughout. AI wrote most of the code, so the effort went int
   - a reference model that shares no code with the queue, run over 300 random seeds
   - planted bugs, to show the tests catch them (`tools/planted_bugs.py`)
   - concurrency tests with time limits
-  - four AI reviews, two of them run apart from the build session (`REVIEWS.md`)
+  - four AI reviews, two of them run in sessions separate from the one that built the code (`REVIEWS.md`)
 - **Where AI was wrong, and how it was caught:**
-  - Two timing bugs passed every test, because a fake clock doesn't move inside a call. Outside AI reviews found both: a lease timed from before a slow cleanup, and a waiting consumer that slept past a lease deadline.
+  - Two timing bugs passed every test, because a fake clock doesn't move inside a call. The two AI reviews run in separate sessions found both: a lease timed from before a slow cleanup, and a waiting consumer that slept past a lease deadline.
   - An early design note put a timed-out message back at the front of a FIFO list, which breaks ordering. An AI review caught it with the A, B, C example above, and it is why each priority is a heap.
   - The first README quoted throughput figures from the prototype, not from this code. They were re-measured.
   - The first README said lease deadlines in a log would survive a restart, which a monotonic clock can't do. The second AI review caught it.
