@@ -109,7 +109,7 @@ BUGS = [
     (
         "no wake-up when a lease becomes the earliest deadline",
         "pqs/queue.py",
-        "        if earliest is None or deadline < earliest:\n            self._wakeup.notify_all()\n",
+        "        if earliest is None or deadline < earliest:\n            self._wakeup.notify_all()\n            self._dead_wakeup.notify_all()\n",
         "",
         "tests/test_concurrency.py::test_second_waiter_gets_the_redelivery_when_the_lease_runs_out",
     ),

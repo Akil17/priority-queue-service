@@ -32,11 +32,10 @@ class Priority(enum.IntEnum):
 
 
 class State(enum.Enum):
-    """Where a stored message is. Acked and expired messages are deleted, so they have no state."""
+    """Where a stored message is in its line: the main queue's, or the dead-letter line. Acked, expired, consumed and dropped messages are deleted, so they have no state."""
 
     READY = "ready"
     IN_FLIGHT = "in_flight"
-    DEAD = "dead"
 
 
 @dataclass(frozen=True)
@@ -44,7 +43,7 @@ class QueueConfig:
     visibility_timeout: float = 30.0  # seconds a dequeued message stays hidden
     max_redeliveries: int = 5  # returns to the line after a failure; one more failure -> dead-letter
     max_payload_bytes: int = MAX_PAYLOAD_BYTES  # at most MAX_PAYLOAD_BYTES
-    max_dead_letters: int = 10_000  # oldest dead letter is dropped (and counted) past this
+    max_dead_letters: int = 10_000  # letters waiting in the dead-letter line; past this the oldest waiting one is dropped (and counted)
     max_messages: int = 1_000_000  # ready + in flight; enqueue is refused (QueueFull) at this many
     max_bytes: int = 1024**3  # payload bytes of ready + in flight; enqueue is refused (QueueFull) past this
 
@@ -77,8 +76,15 @@ class DeadLetter:
     message_id: str
     payload: bytes | str
     priority: Priority
-    attempts: int
+    attempts: int  # deliveries in the main queue, frozen when it was dead-lettered
     reason: str  # "timeout" or "nack": what caused the last failure
+
+
+@dataclass(frozen=True)
+class DeadLetterDelivery(DeadLetter):
+    """What a worker gets from dequeue_dead_letter: the dead letter, and the receipt its ack or nack must carry."""
+
+    receipt: str
 
 
 @dataclass(frozen=True)
@@ -97,13 +103,15 @@ class QueueMetrics:
     ready: dict[str, int]  # by priority name
     in_flight: int
     stored_bytes: int  # payload bytes of ready and in-flight messages; dead letters are not counted
-    dead_letters: int  # currently held in the dead-letter store
+    dead_letters: int  # currently in the dead-letter store: waiting in its line or held by a worker
+    dead_letters_in_flight: int  # the held part of dead_letters
     oldest_ready_age_seconds: float  # 0.0 when nothing is ready
     enqueued_total: dict[str, int]
     acked_total: dict[str, int]
     redelivered_total: dict[str, int]  # by reason: timeout, nack
     dead_lettered_total: int
     dead_letters_dropped_total: int
+    dead_letters_consumed_total: int  # acked from the dead-letter line
     expired_total: int
     rejected_total: int  # enqueues refused because the queue was full
     enqueue_rate_per_second: float  # over the last 60 seconds
