@@ -69,7 +69,7 @@ Errors map to HTTP as follows: bad input is 400, a payload that is too large is 
 
 The brief leaves these points open. These are the rules I chose, each with the one place in the code that changes if the team wants a different rule.
 
-1. **Strict priority.** HIGH is always served before MEDIUM, and MEDIUM before LOW. LOW can starve if HIGH traffic never stops. To change: `Queue._pop_ready` (weighted round-robin or aging would go there).
+1. **Strict priority.** HIGH is always served before MEDIUM, and MEDIUM before LOW. LOW can starve if HIGH traffic never stops. I asked about this one, and the team confirmed that strict priority is what they expect. To change: `Queue._pop_ready` (weighted round-robin or aging would go there).
 2. **A redelivered message keeps its original place** in its priority line. It is still ordered by first arrival, so it is next in line ahead of newer messages. To change: `Queue._fail` (give it a new sequence number to send it to the back).
 3. **A late ack from an earlier delivery is refused.** Acknowledge is by message ID, as the brief says, and it must also carry the receipt of the delivery being acknowledged.
    - The ID alone can't tell two deliveries of one message apart. If consumer A's lease runs out and the message goes to consumer B, an ID-only ack from A would remove the message B is working on. So the receipt is required, and an ack without one is refused with 400.
