@@ -14,6 +14,7 @@
     POST  /queues/{q}/messages/{id}/nack        {"receipt"}                  -> 200 {"outcome"}
                                                 receipt is required: the one from the delivery; a missing or non-string one gives 400
     POST  /queues/{q}/dead-letters/dequeue      {"wait_seconds"}             -> 200 dead letter with a receipt, 204 if none
+                                                (204 too while workers hold max_dead_letters letters)
     POST  /queues/{q}/dead-letters/{id}/ack     {"receipt"}                  -> 200
     POST  /queues/{q}/dead-letters/{id}/nack    {"receipt"}                  -> 200 {"outcome"}
                                                 dead letters are consumed like messages: a lease, then ack, or nack / timeout puts it back

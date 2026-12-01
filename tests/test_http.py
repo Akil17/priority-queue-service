@@ -124,6 +124,22 @@ def test_dead_letters_are_dequeued_acked_and_nacked_over_http(api):
     assert (m["dead_letters"], m["dead_letters_in_flight"], m["dead_letters_consumed_total"]) == (0, 0, 1)
 
 
+def test_at_the_held_limit_the_dead_letter_dequeue_answers_like_an_empty_line(api):
+    api("POST", "/queues", {"name": "jobs", "max_redeliveries": 0, "max_dead_letters": 1})
+    for payload in ("a", "b"):
+        api("POST", "/queues/jobs/messages", {"payload": payload})
+        d = api("POST", "/queues/jobs/dequeue", {})[1]
+        api("POST", f"/queues/jobs/messages/{d['message_id']}/nack", {"receipt": d["receipt"]})
+        if payload == "a":
+            held = api("POST", "/queues/jobs/dead-letters/dequeue", {})[1]  # 1 held: the limit
+    assert api("POST", "/queues/jobs/dead-letters/dequeue", {}) == (204, "")  # b waits, but nothing more is handed out
+    m = api("GET", "/queues/jobs/metrics")[1]
+    assert (m["dead_letters"], m["dead_letters_in_flight"]) == (2, 1)
+    api("POST", f"/queues/jobs/dead-letters/{held['message_id']}/ack", {"receipt": held["receipt"]})
+    status, letter = api("POST", "/queues/jobs/dead-letters/dequeue", {})
+    assert (status, letter["payload"]) == (200, "b")
+
+
 def test_a_dead_lettered_binary_message_is_delivered_as_base64(api):
     api("POST", "/queues", {"name": "jobs", "max_redeliveries": 0})
     api("POST", "/queues/jobs/messages", {"payload": "/w==", "payload_encoding": "base64"})

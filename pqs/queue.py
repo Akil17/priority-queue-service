@@ -14,8 +14,9 @@ Dead letters are consumed with the same contract, from a line of their own:
      ^                              |
      +---- lease ran out or nack ---+   no retry limit and no TTL; it keeps its place in line
 
-The dead-letter line is first in, first out by the time a message was dead-lettered. Only waiting
-letters count toward max_dead_letters; past it the oldest waiting one is dropped and counted.
+The dead-letter line is first in, first out by the time a message was dead-lettered. max_dead_letters
+limits it twice: at most that many letters wait (past it the oldest waiting one is dropped and counted),
+and workers hold at most that many at once (at that limit dequeue_dead_letter hands out nothing).
 In the code a dead letter moves from _messages to _dead, and inside it is READY or IN_FLIGHT
 like any message. Both kinds of lease share one heap, so one lookup finds what an entry refers to.
 
@@ -136,8 +137,10 @@ class Queue:
                 new = dataclasses.replace(self._config, **changes)
             except TypeError as exc:  # unknown setting name
                 raise InvalidArgument(str(exc)) from None
-            self._config = new
+            old, self._config = self._config, new
             self._trim_dead()
+            if new.max_dead_letters > old.max_dead_letters:  # a worker waiting at the held limit may take a letter now
+                self._dead_wakeup.notify_all()
             return new
 
     # ----- producers -----
@@ -225,6 +228,8 @@ class Queue:
 
         Leased like dequeue: hidden for visibility_timeout seconds; ack_dead_letter deletes it, and a nack
         or a lease that runs out puts it back in its place. No retry limit and no TTL apply to it.
+        Workers hold at most max_dead_letters letters at once. At that limit this behaves as if nothing
+        were waiting: it returns None, or waits until a held letter is acked or returned or the cap is raised.
         """
         return self._take((_DEAD_LINE,), self._dead_wakeup, wait_seconds)
 
@@ -243,6 +248,7 @@ class Queue:
             del self._dead[msg.id]
             self._dead_in_flight -= 1
             self._dead_consumed_total += 1
+            self._dead_wakeup.notify()  # one fewer held: a worker waiting at the held limit may take a letter now
 
     def nack_dead_letter(self, message_id: str, receipt: str) -> str:
         """Put a held dead letter back in its place now. Raises like ack_dead_letter.
@@ -343,7 +349,7 @@ class Queue:
                 # Leases that ran out go back in line first, so they compete on priority with everything else.
                 self._housekeep(now)
                 now = self._clock()  # read again: housekeeping can be slow, and a new lease or sleep starts after it
-                msg = self._pop_ready(lines)
+                msg = self._pop_ready(lines) if self._takeable(lines) else None
                 if msg is not None:
                     return self._lease(msg, now, receipt)
                 remaining = give_up_at - time.monotonic()
@@ -384,10 +390,9 @@ class Queue:
             self._dead_in_flight -= 1
             self._push_ready(msg)  # same seq: ahead of letters dead-lettered after it
             self._trim_dead()  # it counts toward the cap again, and may be the oldest waiting one
-            if msg.id not in self._dead:
-                return "dropped"
+            # Wake a worker even if it was dropped: one fewer is held, so a worker waiting at the held limit may take one.
             self._dead_wakeup.notify()
-            return "requeued"
+            return "requeued" if msg.id in self._dead else "dropped"
         self._in_flight -= 1
         msg.receipt = None
         if msg.expires_at is not None and msg.expires_at <= at:
@@ -478,6 +483,12 @@ class Queue:
             heapq.heappop(heap)
             self._stale[line] -= 1
         return None
+
+    def _takeable(self, lines) -> bool:
+        """False while workers hold max_dead_letters letters and `lines` is the dead-letter line. The main lines are always takeable."""
+        if lines != (_DEAD_LINE,):
+            return True
+        return self._dead_in_flight < self._config.max_dead_letters
 
     def _pop_ready(self, lines) -> _Message | None:
         for line in lines:  # HIGH, MEDIUM, LOW for dequeue; the dead-letter line for dequeue_dead_letter

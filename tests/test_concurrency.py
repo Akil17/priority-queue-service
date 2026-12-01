@@ -8,7 +8,9 @@ import random
 import threading
 import time
 
-from pqs import LeaseExpired, Priority, Queue, QueueConfig, QueueFull
+import pytest
+
+from pqs import LeaseExpired, MessageNotFound, Priority, Queue, QueueConfig, QueueFull
 
 JOIN_LIMIT = 30.0  # seconds; far above the normal run time of each test
 
@@ -453,11 +455,14 @@ def test_a_main_waiter_is_not_starved_of_its_wake_up_by_a_dead_letter_worker():
     assert payload == "hello" and waited < 1.5  # a swallowed wake-up sleeps the whole 5 s
 
 
-def test_every_message_is_acked_once_from_the_main_queue_or_from_the_dead_letter_line():
+@pytest.mark.parametrize("max_dead_letters", [10_000, 2], ids=["nothing-dropped", "small-cap"])
+def test_every_message_is_acked_once_from_the_main_queue_or_from_the_dead_letter_line(max_dead_letters):
     # Main consumers crash (20%) and nack (10%) under 50 ms leases with one redelivery, so many messages
-    # are dead-lettered. Dead-letter workers crash and nack too, under the same short leases. Nothing is
-    # dropped (max_dead_letters is high), so in the end every message must be acked exactly once, on one side.
-    q = Queue("jobs", QueueConfig(visibility_timeout=0.05, max_redeliveries=1))
+    # are dead-lettered. Dead-letter workers crash and nack too, under the same short leases. With the high
+    # cap nothing is dropped, so every message must be acked exactly once, on one side. With a cap of 2,
+    # 3 workers compete for 2 held places and waiting letters are dropped: every message must be acked
+    # once or dropped once, and workers never hold more than 2.
+    q = Queue("jobs", QueueConfig(visibility_timeout=0.05, max_redeliveries=1, max_dead_letters=max_dead_letters))
     total = 1000
     ids, acked, consumed = [], [], []
     lock = threading.Lock()
@@ -493,7 +498,8 @@ def test_every_message_is_acked_once_from_the_main_queue_or_from_the_dead_letter
             q.check_invariants()
             q.dead_letters(limit=total)
             m = q.metrics()
-            if sum(m.acked_total.values()) + m.dead_letters_consumed_total == total:
+            assert m.dead_letters_in_flight <= max_dead_letters, "workers hold more letters than the cap"
+            if sum(m.acked_total.values()) + m.dead_letters_consumed_total + m.dead_letters_dropped_total == total:
                 break
             time.sleep(0.01)
         done.set()
@@ -503,9 +509,78 @@ def test_every_message_is_acked_once_from_the_main_queue_or_from_the_dead_letter
     run_all([lambda p=p: produce(p) for p in range(4)] + main + dead + [watch])
     assert len(acked) == len(set(acked)) and len(consumed) == len(set(consumed)), "a message was acked twice"
     assert not set(acked) & set(consumed), "a message was acked from both lines"
-    assert set(acked) | set(consumed) == set(ids), "a message was lost"
     m = q.metrics()
+    dropped = m.dead_letters_dropped_total
+    assert set(acked) | set(consumed) <= set(ids) and len(acked) + len(consumed) + dropped == len(ids), "a message was lost"
     assert (sum(m.ready.values()), m.in_flight, m.dead_letters, m.dead_letters_in_flight) == (0, 0, 0, 0)
-    assert (m.dead_lettered_total, m.dead_letters_consumed_total, m.dead_letters_dropped_total) == (len(consumed), len(consumed), 0)
+    assert (m.dead_lettered_total, m.dead_letters_consumed_total) == (len(consumed) + dropped, len(consumed))
+    if max_dead_letters == 10_000:
+        assert dropped == 0 and set(acked) | set(consumed) == set(ids)
     assert consumed, "no message reached the dead-letter line, so the test checked nothing there"
+    q.check_invariants()
+
+
+# ----- the held limit: a worker blocked by it wakes as soon as a letter can be taken -----
+# The lease is long (30 s), so the waiter's own wake-up at the earliest lease deadline can't hide a missing notify.
+
+
+def held_limit_queue():
+    """A queue with a cap of 1: dead letter A is held, dead letter B waits, so a dead-letter take finds the limit."""
+    q = Queue("jobs", QueueConfig(visibility_timeout=30, max_redeliveries=0, max_dead_letters=1))
+    a = make_dead_letter(q, "a")
+    held = q.dequeue_dead_letter()
+    b = make_dead_letter(q, "b")
+    assert held.message_id == a and q.dequeue_dead_letter() is None
+    return q, held, b
+
+
+def wait_for_a_letter_while(q, trigger):
+    """Start a dead-letter waiter (5 s wait), run trigger once it sleeps, and return (letter, seconds from trigger to letter)."""
+    got = []
+
+    def work():
+        d = q.dequeue_dead_letter(wait_seconds=5)
+        got.append((d, time.monotonic()))
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    time.sleep(0.2)  # the waiter is asleep at the limit by now
+    assert not got, "the waiter took a letter at the held limit"
+    triggered_at = time.monotonic()
+    trigger()
+    worker.join(JOIN_LIMIT)
+    assert not worker.is_alive()
+    d, at = got[0]
+    return d, at - triggered_at
+
+
+def test_a_worker_waiting_at_the_held_limit_wakes_when_a_held_letter_is_acked():
+    q, held, b = held_limit_queue()
+    d, waited = wait_for_a_letter_while(q, lambda: q.ack_dead_letter(held.message_id, held.receipt))
+    assert d is not None and d.message_id == b
+    assert waited < 1.0  # a missing wake-up sleeps the whole 5 s and gets nothing
+    q.check_invariants()
+
+
+def test_a_worker_waiting_at_the_held_limit_wakes_when_a_returning_letter_is_dropped():
+    # A comes back to a line that is full with B, and A is the oldest waiting letter, so A is dropped.
+    # Nothing new waits, but one fewer is held, so the waiter may now take B.
+    q, held, b = held_limit_queue()
+    outcome = []
+    d, waited = wait_for_a_letter_while(q, lambda: outcome.append(q.nack_dead_letter(held.message_id, held.receipt)))
+    assert outcome == ["dropped"]
+    assert d is not None and d.message_id == b
+    assert waited < 1.0  # a missing wake-up sleeps the whole 5 s and gets nothing
+    m = q.metrics()
+    assert (m.dead_letters, m.dead_letters_in_flight, m.dead_letters_dropped_total) == (1, 1, 1)  # only B is held
+    with pytest.raises(MessageNotFound):  # A is gone, and its old receipt holds nothing
+        q.ack_dead_letter(held.message_id, held.receipt)
+    q.check_invariants()
+
+
+def test_a_worker_waiting_at_the_held_limit_wakes_when_the_cap_is_raised():
+    q, _, b = held_limit_queue()
+    d, waited = wait_for_a_letter_while(q, lambda: q.configure(max_dead_letters=2))
+    assert d is not None and d.message_id == b
+    assert waited < 1.0  # a missing wake-up sleeps the whole 5 s and gets nothing
     q.check_invariants()

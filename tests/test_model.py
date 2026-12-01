@@ -2,7 +2,7 @@
 
 The model shares no code with the queue. It stores messages in a plain dict and finds the next
 one by sorting everything, which is slow but easy to see is right. Dead letters are a second
-dict, consumed with the same rules. Any difference in whether enqueue is refused, what either
+dict, consumed with the same rules, with at most max_dead_letters held at once. Any difference in whether enqueue is refused, what either
 dequeue returns, what any ack or nack does, or what the metrics say fails the test with the seed.
 """
 
@@ -118,6 +118,8 @@ class Model:
 
     def dequeue_dead(self, now):
         self.settle(now)
+        if sum(1 for x in self.dead.values() if x["state"] == "in_flight") >= self.max_dead_letters:
+            return None  # workers hold max_dead_letters letters: nothing more is handed out, even if letters wait
         waiting = [x for x in self.dead.values() if x["state"] == "ready"]
         if not waiting:
             return None

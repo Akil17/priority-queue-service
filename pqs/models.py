@@ -43,7 +43,7 @@ class QueueConfig:
     visibility_timeout: float = 30.0  # seconds a dequeued message stays hidden
     max_redeliveries: int = 5  # returns to the line after a failure; one more failure -> dead-letter
     max_payload_bytes: int = MAX_PAYLOAD_BYTES  # at most MAX_PAYLOAD_BYTES
-    max_dead_letters: int = 10_000  # letters waiting in the dead-letter line; past this the oldest waiting one is dropped (and counted)
+    max_dead_letters: int = 10_000  # letters waiting in the dead-letter line, past which the oldest waiting one is dropped (and counted); also the most letters workers may hold at once
     max_messages: int = 1_000_000  # ready + in flight; enqueue is refused (QueueFull) at this many
     max_bytes: int = 1024**3  # payload bytes of ready + in flight; enqueue is refused (QueueFull) past this
 

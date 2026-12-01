@@ -814,3 +814,61 @@ def test_lowering_the_cap_drops_only_waiting_letters(make_queue):
     assert q.metrics().dead_letters_dropped_total == 1
     q.ack_dead_letter(a, held.receipt)
     assert q.dequeue_dead_letter().message_id == c
+
+
+# ----- the held limit: workers hold at most max_dead_letters letters at once -----
+
+
+def test_at_the_held_limit_a_dead_letter_take_returns_nothing_until_a_held_letter_is_acked(make_queue):
+    q = make_queue(max_redeliveries=0, max_dead_letters=2)
+    a, b = dead_letter(q, "a"), dead_letter(q, "b")
+    held_a, held_b = q.dequeue_dead_letter(), q.dequeue_dead_letter()  # 2 held: the limit
+    c = dead_letter(q, "c")
+    assert q.dequeue_dead_letter() is None  # c waits, but nothing more is handed out
+    m = q.metrics()
+    assert (m.dead_letters, m.dead_letters_in_flight, m.dead_letters_dropped_total) == (3, 2, 0)
+    q.ack_dead_letter(a, held_a.receipt)
+    assert q.dequeue_dead_letter().message_id == c
+    assert q.dequeue_dead_letter() is None  # b and c held: at the limit again
+    q.ack_dead_letter(b, held_b.receipt)
+
+
+def test_a_worker_that_takes_dead_letters_and_never_acks_holds_at_most_the_cap(make_queue):
+    # Before the held limit, this worker held all 50 letters with a cap of 2 and nothing was dropped.
+    q = make_queue(max_redeliveries=0, max_dead_letters=2)
+    held = []
+    for i in range(50):
+        dead_letter(q, str(i))
+        d = q.dequeue_dead_letter()
+        if d is not None:
+            held.append(d.message_id)
+    assert len(held) == 2  # the first two; every later take found the limit
+    m = q.metrics()
+    assert (m.dead_letters, m.dead_letters_in_flight, m.dead_lettered_total, m.dead_letters_dropped_total) == (4, 2, 50, 46)
+    assert len(q.dead_letters(limit=100)) == 4  # 2 held and 2 waiting: at most twice the cap
+
+
+def test_lowering_the_cap_below_the_held_count_keeps_held_letters_and_hands_out_none_until_below_it(make_queue):
+    q = make_queue(max_redeliveries=0)
+    a, b, c, d = (dead_letter(q, x) for x in "abcd")
+    held = [q.dequeue_dead_letter() for _ in range(3)]  # a, b and c held; d waits
+    q.configure(max_dead_letters=1)  # 3 held, over the new cap: none is dropped or taken back
+    assert [x.message_id for x in q.dead_letters()] == [a, b, c, d]
+    for letter in held:
+        assert q.dequeue_dead_letter() is None  # 3, then 2, then 1 held: none below the cap of 1
+        q.ack_dead_letter(letter.message_id, letter.receipt)  # a held letter's ack still works
+    assert q.dequeue_dead_letter().message_id == d  # 0 held: below the cap
+    m = q.metrics()
+    assert (m.dead_letters_dropped_total, m.dead_letters_consumed_total, m.dead_letters_in_flight) == (0, 3, 1)
+
+
+def test_the_main_queue_is_not_affected_by_the_held_limit(make_queue):
+    q = make_queue(max_redeliveries=0, max_dead_letters=1)
+    dead_letter(q, "a")
+    q.dequeue_dead_letter()  # 1 held: the limit
+    dead_letter(q, "b")
+    mid = q.enqueue("job")
+    d = q.dequeue()
+    assert d is not None and d.message_id == mid
+    q.ack(mid, d.receipt)
+    assert q.dequeue_dead_letter() is None
