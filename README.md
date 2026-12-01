@@ -28,7 +28,7 @@ flowchart LR
 | Locking | One lock per queue | No parallel work inside one queue | A dequeue changes several structures together. Measured at about 75,000 messages/s with 8 threads, and the interpreter lock caps one queue anyway. |
 | Timeouts | No background threads. Every call first applies the timeouts that are due | One call can pay for a burst (about 120 ms for 100,000 timeouts at once) | State is exact whenever anyone looks, and tests run on a fake clock. |
 | Acknowledge | By message id plus the receipt of that delivery, both required | Consumers must keep the receipt until they ack | The id alone can't tell two deliveries of one message apart, so a late ack could remove a message another consumer is working on. |
-| Limits | A queue is capped by message count and by payload bytes, and refuses new messages when full. A full dead-letter line drops its oldest waiting letter | Producers must handle a refusal, and old dead letters can be lost | Memory stays bounded, and every refusal and drop is counted. |
+| Limits | A queue is capped by message count and by payload bytes, and refuses new messages when full. A full dead-letter line drops its oldest waiting letter | Producers must handle a refusal, and old dead letters can be lost | Memory for waiting messages stays bounded, and every refusal and drop is counted. Dead letters that workers hold are the one exception (assumption 8). |
 | Metrics | Counters updated on every change | A little bookkeeping on each operation | Reading metrics never scans the queue. |
 
 Each decision is explained below, with the assumptions behind it.
@@ -94,10 +94,11 @@ The brief leaves these points open. These are the rules I chose, each with the o
 8. **The dead-letter line is bounded, and when full it drops its oldest waiting letter** (`max_dead_letters`, default 10,000). Each drop is counted in `pq_dead_letters_dropped_total`.
    - Only waiting letters count toward the cap, and only waiting letters are dropped. A letter a worker holds is never dropped, so the worker's ack always works.
    - The store can therefore hold more than the cap, by the number of letters held at that moment. A held letter whose lease runs out, or that is nacked, goes back in line and counts again. If it is then the oldest waiting letter and the line is over the cap, it is the one dropped.
+   - Nothing limits how many letters workers hold, so held letters are not bounded. A worker that keeps taking letters and never acks them keeps all of them in the store: with a cap of 2, I measured 50 letters held and none dropped. Well-behaved workers hold one letter each, so the excess is the number of workers. `pq_dead_letters_in_flight` shows it. The fix would be a limit on held letters in `dequeue_dead_letter`.
    - Growing without limit would let one producer of poison messages take the process down.
    - Refusing to dead-letter would leave poison messages cycling in the main queue.
    - Dropping the oldest keeps the newest failures, which are the ones someone debugging wants. A production version keeps dead letters on disk and alerts on the dropped counter.
-   - Dead letters are not counted in `max_bytes`. At the defaults the store can hold 10,000 messages of 256 KiB, about 2.4 GiB, so lower `max_dead_letters` for queues with large payloads.
+   - Dead letters are not counted in `max_bytes`. At the defaults the waiting line can hold 10,000 messages of 256 KiB, about 2.4 GiB, plus whatever workers hold, so lower `max_dead_letters` for queues with large payloads.
    - To change: `Queue._trim_dead`.
 9. **Dead letters are consumed with the same contract as the main queue.** I asked about this one too, and the team confirmed that the dead-letter queue should be consumable; the detailed rules below are my choices. A worker calls `dequeue_dead_letter` and gets a receipt and a lease; `ack_dead_letter` deletes the letter; a nack or a lease that runs out puts it back. The rules for the dead-letter line:
    - It is first in, first out by the time a message was dead-lettered, whatever its priority. The priority is kept as a field. A letter whose delivery fails keeps its place.
