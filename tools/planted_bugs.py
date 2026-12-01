@@ -211,6 +211,34 @@ BUGS = [
         "while len(self._dead) > self._config.max_dead_letters:",
         "tests/test_delivery.py::test_a_new_failure_drops_the_oldest_waiting_letter_not_the_held_one",
     ),
+    (
+        "held-letter limit not enforced",
+        "pqs/queue.py",
+        "return self._dead_in_flight < self._config.max_dead_letters",
+        "return True",
+        "tests/test_delivery.py::test_at_the_held_limit_a_dead_letter_take_returns_nothing_until_a_held_letter_is_acked",
+    ),
+    (
+        "ack_dead_letter does not wake a waiter blocked by the limit",
+        "pqs/queue.py",
+        "self._dead_consumed_total += 1\n            self._dead_wakeup.notify()",
+        "self._dead_consumed_total += 1",
+        "tests/test_concurrency.py::test_a_worker_waiting_at_the_held_limit_wakes_when_a_held_letter_is_acked",
+    ),
+    (
+        "a dropped returning letter does not wake a waiter",
+        "pqs/queue.py",
+        'self._dead_wakeup.notify()\n            return "requeued" if msg.id in self._dead else "dropped"',
+        'if msg.id not in self._dead:\n                return "dropped"\n            self._dead_wakeup.notify()\n            return "requeued"',
+        "tests/test_concurrency.py::test_a_worker_waiting_at_the_held_limit_wakes_when_a_returning_letter_is_dropped",
+    ),
+    (
+        "raising max_dead_letters does not wake a waiter blocked by the limit",
+        "pqs/queue.py",
+        "if new.max_dead_letters > old.max_dead_letters:",
+        "if False:",
+        "tests/test_concurrency.py::test_a_worker_waiting_at_the_held_limit_wakes_when_the_cap_is_raised",
+    ),
 ]
 
 
