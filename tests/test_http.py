@@ -98,6 +98,41 @@ def test_nack_returns_the_outcome(api):
     assert api("POST", f"/queues/jobs/messages/{mid}/nack", {"receipt": receipt}) == (200, {"outcome": "requeued"})
 
 
+def test_dead_letters_are_dequeued_acked_and_nacked_over_http(api):
+    api("POST", "/queues", {"name": "jobs", "visibility_timeout": 10, "max_redeliveries": 0})
+    assert api("POST", "/queues/jobs/dead-letters/dequeue", {}) == (204, "")
+    mid = api("POST", "/queues/jobs/messages", {"payload": "poison", "priority": "LOW"})[1]["message_id"]
+    d = api("POST", "/queues/jobs/dequeue", {})[1]
+    assert api("POST", f"/queues/jobs/messages/{mid}/nack", {"receipt": d["receipt"]}) == (200, {"outcome": "dead_lettered"})
+    status, first = api("POST", "/queues/jobs/dead-letters/dequeue", {"wait_seconds": 0})
+    assert status == 200 and set(first) == {"message_id", "payload", "priority", "attempts", "reason", "receipt"}
+    assert (first["message_id"], first["payload"], first["priority"], first["attempts"], first["reason"]) == (mid, "poison", "LOW", 1, "nack")
+    status, err = api("POST", f"/queues/jobs/messages/{mid}/ack", {"receipt": first["receipt"]})  # the main route refuses it
+    assert (status, err["error"]) == (409, "LeaseExpired")
+    status, body = api("GET", "/queues/jobs/dead-letters")
+    assert status == 200 and "receipt" not in body["dead_letters"][0]  # the read-only list never shows one
+    assert api("POST", f"/queues/jobs/dead-letters/{mid}/nack", {"receipt": first["receipt"]}) == (200, {"outcome": "requeued"})
+    status, err = api("POST", f"/queues/jobs/dead-letters/{mid}/ack", {"receipt": first["receipt"]})
+    assert (status, err["error"]) == (409, "LeaseExpired")  # back in line, not held
+    second = api("POST", "/queues/jobs/dead-letters/dequeue", {})[1]
+    status, err = api("POST", f"/queues/jobs/dead-letters/{mid}/ack", {"receipt": first["receipt"]})
+    assert (status, err["error"]) == (409, "StaleReceipt")
+    assert api("POST", f"/queues/jobs/dead-letters/{mid}/ack", {"receipt": second["receipt"]}) == (200, {"acked": mid})
+    status, err = api("POST", f"/queues/jobs/dead-letters/{mid}/ack", {"receipt": second["receipt"]})
+    assert (status, err["error"]) == (404, "MessageNotFound")
+    m = api("GET", "/queues/jobs/metrics")[1]
+    assert (m["dead_letters"], m["dead_letters_in_flight"], m["dead_letters_consumed_total"]) == (0, 0, 1)
+
+
+def test_a_dead_lettered_binary_message_is_delivered_as_base64(api):
+    api("POST", "/queues", {"name": "jobs", "max_redeliveries": 0})
+    api("POST", "/queues/jobs/messages", {"payload": "/w==", "payload_encoding": "base64"})
+    d = api("POST", "/queues/jobs/dequeue", {})[1]
+    api("POST", f"/queues/jobs/messages/{d['message_id']}/nack", {"receipt": d["receipt"]})
+    letter = api("POST", "/queues/jobs/dead-letters/dequeue", {})[1]
+    assert (letter["payload"], letter["payload_encoding"]) == ("/w==", "base64")
+
+
 @pytest.mark.parametrize("action", ["ack", "nack"])
 @pytest.mark.parametrize("body", [{}, {"receipt": None}, {"receipt": ""}, {"receipt": 7}, {"receipt": ["r"]}], ids=["missing", "null", "empty", "int", "list"])
 def test_ack_and_nack_without_a_receipt_are_refused_and_change_nothing(api, action, body):
@@ -165,6 +200,17 @@ def test_admin_routes(api):
         ("POST", "/queues/jobs/messages/abc/ack", {"receipt": "r"}, 404, "MessageNotFound"),
         ("POST", "/queues/jobs/messages/abc/ack", {}, 400, "InvalidArgument"),
         ("POST", "/queues/jobs/messages/abc/ack", {"receipt": 7}, 400, "InvalidArgument"),
+        ("POST", "/queues/jobs/dead-letters/dequeue", {"wait_seconds": 999}, 400, "InvalidArgument"),
+        ("POST", "/queues/jobs/dead-letters/dequeue", {"wait_seconds": -1}, 400, "InvalidArgument"),
+        ("POST", "/queues/jobs/dead-letters/dequeue", {"extra": 1}, 400, "InvalidArgument"),
+        ("POST", "/queues/nope/dead-letters/dequeue", {}, 404, "QueueNotFound"),
+        ("GET", "/queues/jobs/dead-letters/dequeue", None, 405, "Method Not Allowed"),
+        ("POST", "/queues/jobs/dead-letters/abc/ack", {"receipt": "r"}, 404, "MessageNotFound"),
+        ("POST", "/queues/jobs/dead-letters/abc/nack", {"receipt": "r"}, 404, "MessageNotFound"),
+        ("POST", "/queues/jobs/dead-letters/abc/ack", {}, 400, "InvalidArgument"),
+        ("POST", "/queues/jobs/dead-letters/abc/nack", {"receipt": None}, 400, "InvalidArgument"),
+        ("POST", "/queues/jobs/dead-letters/abc/ack", {"receipt": 7}, 400, "InvalidArgument"),
+        ("POST", "/queues/jobs/dead-letters/abc/ack", {"receipt": "r", "extra": 1}, 400, "InvalidArgument"),
         ("GET", "/queues/jobs/dead-letters?limit=x", None, 400, "InvalidArgument"),
         ("GET", "/nowhere", None, 404, "Not Found"),
         ("DELETE", "/queues", None, 501, None),
@@ -253,6 +299,21 @@ def test_a_client_that_hangs_up_mid_wait_is_not_given_a_message(api):
     api("POST", "/queues/jobs/messages", {"payload": "x"})
     status, d = api("POST", "/queues/jobs/dequeue", {})
     assert (status, d["attempt"]) == (200, 1)
+
+
+def test_a_client_that_hangs_up_mid_wait_is_not_given_a_dead_letter(api):
+    api("POST", "/queues", {"name": "jobs", "max_redeliveries": 0})
+    sock = socket.create_connection(("127.0.0.1", api.port))
+    body = b'{"wait_seconds": 10}'
+    sock.sendall(b"POST /queues/jobs/dead-letters/dequeue HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+    time.sleep(0.2)
+    sock.close()  # gave up waiting
+    time.sleep(0.8)  # the server notices at the end of its current wait slice (0.25 s)
+    mid = api("POST", "/queues/jobs/messages", {"payload": "x"})[1]["message_id"]
+    d = api("POST", "/queues/jobs/dequeue", {})[1]
+    api("POST", f"/queues/jobs/messages/{mid}/nack", {"receipt": d["receipt"]})
+    status, letter = api("POST", "/queues/jobs/dead-letters/dequeue", {})
+    assert (status, letter["message_id"]) == (200, mid)  # not leased to the client that left
 
 
 def test_unexpected_errors_return_500_and_are_logged(api, monkeypatch, capsys):
@@ -379,6 +440,7 @@ NUMERIC_FIELDS = (
     + [
         ("POST", "/queues/jobs/messages", "ttl_seconds"),
         ("POST", "/queues/jobs/dequeue", "wait_seconds"),
+        ("POST", "/queues/jobs/dead-letters/dequeue", "wait_seconds"),
         ("GET", "/queues/jobs/dead-letters", "limit"),
     ]
 )

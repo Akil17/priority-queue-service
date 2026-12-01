@@ -9,6 +9,7 @@ from .metrics import render_prometheus
 from .models import (
     QUEUE_NAME_RE,
     DeadLetter,
+    DeadLetterDelivery,
     Delivery,
     InvalidArgument,
     Priority,
@@ -88,6 +89,15 @@ class QueueService:
 
     def dead_letters(self, name: str, limit: int = 100) -> list[DeadLetter]:
         return self.queue(name).dead_letters(limit)
+
+    def dequeue_dead_letter(self, name: str, wait_seconds: float = 0.0) -> DeadLetterDelivery | None:
+        return self.queue(name).dequeue_dead_letter(wait_seconds)
+
+    def ack_dead_letter(self, name: str, message_id: str, receipt: str) -> None:
+        self.queue(name).ack_dead_letter(message_id, receipt)
+
+    def nack_dead_letter(self, name: str, message_id: str, receipt: str) -> str:
+        return self.queue(name).nack_dead_letter(message_id, receipt)
 
     # ----- monitoring -----
 

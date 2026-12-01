@@ -65,7 +65,8 @@ _METRICS = [
     ("pq_messages_ready", "gauge", "Messages waiting to be dequeued, by priority."),
     ("pq_messages_in_flight", "gauge", "Messages dequeued and not yet acked or timed out."),
     ("pq_stored_bytes", "gauge", "Payload bytes held by ready and in-flight messages."),
-    ("pq_dead_letter_messages", "gauge", "Messages currently held in the dead-letter store."),
+    ("pq_dead_letter_messages", "gauge", "Messages currently in the dead-letter store, waiting or taken by a worker."),
+    ("pq_dead_letters_in_flight", "gauge", "Dead letters taken by a worker and not yet acked or timed out."),
     ("pq_oldest_message_age_seconds", "gauge", "Age of the oldest ready (not in flight, not expired) message."),
     ("pq_enqueued_total", "counter", "Messages enqueued. Throughput: rate(pq_enqueued_total[1m])."),
     ("pq_enqueue_rejected_total", "counter", "Enqueues refused because the queue was full."),
@@ -74,7 +75,8 @@ _METRICS = [
     ("pq_ack_rate_per_second", "gauge", "Messages acknowledged per second, averaged over the last 60 seconds. Inside Prometheus, rate(pq_acked_total[1m]) is more accurate."),
     ("pq_redelivered_total", "counter", "Messages returned to the line after a failure, by reason."),
     ("pq_dead_lettered_total", "counter", "Messages moved to the dead-letter store."),
-    ("pq_dead_letters_dropped_total", "counter", "Dead letters dropped because the store was full."),
+    ("pq_dead_letters_dropped_total", "counter", "Waiting dead letters dropped because the dead-letter line was full."),
+    ("pq_dead_letters_consumed_total", "counter", "Dead letters acked from the dead-letter line."),
     ("pq_expired_total", "counter", "Messages deleted because their TTL passed before an ack."),
     ("pq_wait_seconds", "histogram", "Seconds from enqueue to first delivery, by priority."),
 ]
@@ -91,6 +93,7 @@ def render_prometheus(snapshots: Iterable[QueueMetrics]) -> str:
         samples["pq_messages_in_flight"].append(f'{{queue="{q}"}} {m.in_flight}')
         samples["pq_stored_bytes"].append(f'{{queue="{q}"}} {m.stored_bytes}')
         samples["pq_dead_letter_messages"].append(f'{{queue="{q}"}} {m.dead_letters}')
+        samples["pq_dead_letters_in_flight"].append(f'{{queue="{q}"}} {m.dead_letters_in_flight}')
         samples["pq_oldest_message_age_seconds"].append(f'{{queue="{q}"}} {m.oldest_ready_age_seconds:.3f}')
         for priority, count in m.enqueued_total.items():
             samples["pq_enqueued_total"].append(f'{{queue="{q}",priority="{priority}"}} {count}')
@@ -103,6 +106,7 @@ def render_prometheus(snapshots: Iterable[QueueMetrics]) -> str:
             samples["pq_redelivered_total"].append(f'{{queue="{q}",reason="{reason}"}} {count}')
         samples["pq_dead_lettered_total"].append(f'{{queue="{q}"}} {m.dead_lettered_total}')
         samples["pq_dead_letters_dropped_total"].append(f'{{queue="{q}"}} {m.dead_letters_dropped_total}')
+        samples["pq_dead_letters_consumed_total"].append(f'{{queue="{q}"}} {m.dead_letters_consumed_total}')
         samples["pq_expired_total"].append(f'{{queue="{q}"}} {m.expired_total}')
         for priority, h in m.wait_seconds.items():
             # A histogram's samples are named <name>_bucket, <name>_sum and <name>_count, so these start with the suffix.

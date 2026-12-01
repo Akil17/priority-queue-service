@@ -3,6 +3,7 @@
 from .models import (
     MAX_WAIT_SECONDS,
     DeadLetter,
+    DeadLetterDelivery,
     Delivery,
     InvalidArgument,
     LeaseExpired,
@@ -24,6 +25,7 @@ from .service import QueueService
 __all__ = [
     "MAX_WAIT_SECONDS",
     "DeadLetter",
+    "DeadLetterDelivery",
     "Delivery",
     "InvalidArgument",
     "LeaseExpired",

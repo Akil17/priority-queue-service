@@ -45,6 +45,9 @@ def test_bad_settings_are_rejected(settings):
         lambda s: s.nack("missing", "id", "receipt"),
         lambda s: s.metrics("missing"),
         lambda s: s.dead_letters("missing"),
+        lambda s: s.dequeue_dead_letter("missing"),
+        lambda s: s.ack_dead_letter("missing", "id", "receipt"),
+        lambda s: s.nack_dead_letter("missing", "id", "receipt"),
         lambda s: s.configure_queue("missing", visibility_timeout=1),
     ],
 )
@@ -62,6 +65,19 @@ def test_service_calls_reach_the_queue():
     svc.ack("jobs", mid, d.receipt)
     assert svc.metrics("jobs").acked_total["HIGH"] == 1
     assert [m.queue for m in svc.all_metrics()] == ["jobs"]
+
+
+def test_service_dead_letter_calls_reach_the_queue():
+    svc = QueueService()
+    svc.create_queue("jobs", max_redeliveries=0)
+    mid = svc.enqueue("jobs", "payload")
+    d = svc.dequeue("jobs")
+    svc.nack("jobs", mid, d.receipt)
+    letter = svc.dequeue_dead_letter("jobs")
+    assert svc.nack_dead_letter("jobs", mid, letter.receipt) == "requeued"
+    letter = svc.dequeue_dead_letter("jobs", wait_seconds=0.1)
+    svc.ack_dead_letter("jobs", mid, letter.receipt)
+    assert svc.metrics("jobs").dead_letters_consumed_total == 1
 
 
 @pytest.mark.parametrize("settings", [{"name": "x"}, {"self": 1}])

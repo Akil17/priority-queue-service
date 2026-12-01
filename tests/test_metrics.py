@@ -115,6 +115,7 @@ def test_every_line_of_the_prometheus_output_is_well_formed(clock):
         q.dequeue()  # never acked: dead-lettered when its lease runs out
         q.enqueue("c")
         clock.advance(5)
+        q.dequeue_dead_letter()  # held by a dead-letter worker
     text = render_prometheus([q.metrics() for q in queues])
     helped, kinds = set(), {}
     buckets, counts = {}, {}  # by (histogram, labels without le)
@@ -169,6 +170,25 @@ def test_prometheus_label_values_are_escaped():
         wait_seconds={},
     )
     assert 'pq_messages_in_flight{queue="we\\"ird\\\\name"} 0' in render_prometheus([m])
+
+
+def test_dead_letter_consumption_metrics(make_queue):
+    q = make_queue(max_redeliveries=0)
+    for payload in "abc":
+        q.enqueue(payload)
+        d = q.dequeue()
+        q.nack(d.message_id, d.receipt)
+    a = q.dequeue_dead_letter()
+    q.ack_dead_letter(a.message_id, a.receipt)
+    q.dequeue_dead_letter()  # b is held
+    m = q.metrics()
+    assert (m.dead_letters, m.dead_letters_in_flight, m.dead_letters_consumed_total, m.dead_lettered_total) == (2, 1, 1, 3)
+    text = render_prometheus([m])
+    assert "# TYPE pq_dead_letters_in_flight gauge" in text
+    assert "# TYPE pq_dead_letters_consumed_total counter" in text
+    assert 'pq_dead_letter_messages{queue="test"} 2' in text  # waiting and held
+    assert 'pq_dead_letters_in_flight{queue="test"} 1' in text
+    assert 'pq_dead_letters_consumed_total{queue="test"} 1' in text
 
 
 def test_refused_enqueues_are_counted(make_queue):

@@ -6,13 +6,17 @@
     POST  /queues                               {"name", settings...}        -> 201 settings
     PATCH /queues/{q}                           {settings...}                -> 200 settings
     GET   /queues/{q}/metrics                   JSON snapshot
-    GET   /queues/{q}/dead-letters?limit=N      {"dead_letters": [...]}
+    GET   /queues/{q}/dead-letters?limit=N      {"dead_letters": [...]}  read-only: waiting and held letters, no receipts
     POST  /queues/{q}/messages                  {"payload", "payload_encoding", "priority", "ttl_seconds"} -> 201 {"message_id"}
                                                 payload_encoding is optional; "base64" sends payload as base64 text of bytes
     POST  /queues/{q}/dequeue                   {"wait_seconds"}             -> 200 delivery, 204 if none
     POST  /queues/{q}/messages/{id}/ack         {"receipt"}                  -> 200
     POST  /queues/{q}/messages/{id}/nack        {"receipt"}                  -> 200 {"outcome"}
                                                 receipt is required: the one from the delivery; a missing or non-string one gives 400
+    POST  /queues/{q}/dead-letters/dequeue      {"wait_seconds"}             -> 200 dead letter with a receipt, 204 if none
+    POST  /queues/{q}/dead-letters/{id}/ack     {"receipt"}                  -> 200
+    POST  /queues/{q}/dead-letters/{id}/nack    {"receipt"}                  -> 200 {"outcome"}
+                                                dead letters are consumed like messages: a lease, then ack, or nack / timeout puts it back
 
 Errors come back as {"error": <type>, "message": <text>} with 400, 404, 409, 413 or 429 (queue full, or too many queues).
 Each request runs on its own thread (ThreadingHTTPServer); all locking is in the queues.
@@ -81,6 +85,8 @@ _ROUTES = [
     ("POST", re.compile(rf"^/queues/{_Q}/messages$"), "enqueue"),
     ("POST", re.compile(rf"^/queues/{_Q}/dequeue$"), "dequeue"),
     ("POST", re.compile(rf"^/queues/{_Q}/messages/(?P<message_id>[A-Za-z0-9_-]{{1,64}})/(?P<action>ack|nack)$"), "settle"),
+    ("POST", re.compile(rf"^/queues/{_Q}/dead-letters/dequeue$"), "dequeue_dead_letter"),
+    ("POST", re.compile(rf"^/queues/{_Q}/dead-letters/(?P<message_id>[A-Za-z0-9_-]{{1,64}})/(?P<action>ack|nack)$"), "settle_dead_letter"),
 ]
 
 
@@ -218,7 +224,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _h_dequeue(self, body: dict, queue: str, **_: object) -> None:
         _only(body, {"wait_seconds"})
-        delivery = self._long_poll(queue, body.get("wait_seconds", 0.0))
+        delivery = self._long_poll(self.service.dequeue, queue, body.get("wait_seconds", 0.0))
         if delivery is None:
             self._send(HTTPStatus.NO_CONTENT, b"", None)
         else:
@@ -233,8 +239,25 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send_json(HTTPStatus.OK, {"outcome": self.service.nack(queue, message_id, receipt)})
 
-    def _long_poll(self, queue: str, wait: object):
-        """Dequeue, waiting in slices of at most POLL_SLICE seconds and stopping early if the client hung up.
+    def _h_dequeue_dead_letter(self, body: dict, queue: str, **_: object) -> None:
+        _only(body, {"wait_seconds"})
+        letter = self._long_poll(self.service.dequeue_dead_letter, queue, body.get("wait_seconds", 0.0))
+        if letter is None:
+            self._send(HTTPStatus.NO_CONTENT, b"", None)
+        else:
+            self._send_json(HTTPStatus.OK, {**_dead_letter_json(letter), "receipt": letter.receipt})
+
+    def _h_settle_dead_letter(self, body: dict, queue: str, message_id: str, action: str, **_: object) -> None:
+        _only(body, {"receipt"})
+        receipt = body.get("receipt")  # the queue refuses a missing or non-string receipt
+        if action == "ack":
+            self.service.ack_dead_letter(queue, message_id, receipt)
+            self._send_json(HTTPStatus.OK, {"acked": message_id})
+        else:
+            self._send_json(HTTPStatus.OK, {"outcome": self.service.nack_dead_letter(queue, message_id, receipt)})
+
+    def _long_poll(self, dequeue, queue: str, wait: object):
+        """Dequeue (main or dead-letter, as passed in), waiting in slices of at most POLL_SLICE seconds and stopping early if the client hung up.
 
         Without this, a client that gave up mid-wait would still be handed the next message, which
         then sits hidden until its lease runs out and uses up one of its attempts. A client that
@@ -246,7 +269,7 @@ class Handler(BaseHTTPRequestHandler):
         give_up_at = time.monotonic() + wait
         while True:
             remaining = max(give_up_at - time.monotonic(), 0.0)
-            delivery = self.service.dequeue(queue, min(remaining, POLL_SLICE))
+            delivery = dequeue(queue, min(remaining, POLL_SLICE))
             if delivery is not None or remaining <= POLL_SLICE or self._client_gone():
                 return delivery
 
