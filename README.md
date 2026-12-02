@@ -50,6 +50,53 @@ python3 -m stubs.consumer --dead-letters                         # takes and ack
 curl -s localhost:8080/metrics
 ```
 
+### Live dashboard (Grafana)
+
+`monitoring/` starts the service, Prometheus and Grafana with one command. The dashboard shows a table with one row per queue (ready, in flight, dead letters waiting and held, enqueues and acks per second, oldest ready age, stored bytes), and charts of messages by priority, message rates, dead letters, wait time (p50 and p95) and stored bytes. The Queue menu at the top picks which queues it shows. I run the service in a container too, so Prometheus reaches it by name in the same way under Docker Desktop and Colima. It uses the repo read-only and needs no build step.
+
+1. Install Docker. Either install Docker Desktop and start it once, or use Colima:
+
+   ```bash
+   brew install colima docker docker-compose
+   mkdir -p ~/.docker/cli-plugins
+   ln -sfn "$(brew --prefix)/opt/docker-compose/bin/docker-compose" ~/.docker/cli-plugins/docker-compose   # so `docker compose` works
+   colima start
+   ```
+
+2. From the repo folder, start the three containers. The first run downloads the three images, about 2.5 GB on disk.
+
+   ```bash
+   docker compose -f monitoring/docker-compose.yml up -d
+   ```
+
+3. Open http://localhost:3000. The "Priority queue service" dashboard opens without a login (its own address is http://localhost:3000/d/pqs-overview). It refreshes every 5 s, which is also how often Prometheus reads `/metrics`.
+
+4. Send traffic with the stubs, each command in its own terminal from the repo folder, and stop each with Ctrl-C. The stubs open a new connection for every request, so I keep the producers to small batches with a pause. A producer running flat out can use up the Mac's local ports within a minute, and then every call fails with `Can't assign requested address`.
+
+   ```bash
+   # first the two queues: emails with the defaults, and orders, which fails fast (a 1 s visibility timeout, dead-lettered after one redelivery)
+   curl -s -X POST localhost:8080/queues -d '{"name": "emails"}'
+   curl -s -X POST localhost:8080/queues -d '{"name": "orders", "visibility_timeout": 1, "max_redeliveries": 1}'
+
+   while true; do python3 -m stubs.producer --queue emails --count 50 --workers 1; sleep 1; done   # about 45 messages/s
+   while true; do python3 -m stubs.producer --queue orders --count 20 --workers 1; sleep 1; done   # 15 to 20 messages/s
+   python3 -m stubs.consumer --queue emails --idle-exit 3600                    # acks everything
+   python3 -m stubs.consumer --queue orders --crash 0.5 --idle-exit 3600        # drops half its deliveries, so they come back or are dead-lettered
+   python3 -m stubs.consumer --queue orders --dead-letters --idle-exit 3600     # takes and acks the dead letters
+   ```
+
+5. Stop everything:
+
+   ```bash
+   docker compose -f monitoring/docker-compose.yml down
+   colima stop        # only if you use Colima
+   ```
+
+- The service now runs in the container on port 8080, so don't also run `python3 -m pqs` on the host. The two would need the same port.
+- Queues live in memory, so they are empty again whenever the container restarts. Prometheus keeps no history after `down` either.
+- Every port (8080, 9090 for Prometheus, 3000 for Grafana) is bound to 127.0.0.1, so nothing is reachable from the network.
+- The repo must sit inside your home folder, which Docker Desktop and Colima share with containers by default.
+
 ## API
 
 | Operation | Library (`QueueService`) | HTTP |
