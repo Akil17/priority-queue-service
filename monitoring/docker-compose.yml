@@ -1,0 +1,45 @@
+# Live dashboard for the queue service: the service, Prometheus and Grafana.
+#   docker compose -f monitoring/docker-compose.yml up -d
+#   open http://localhost:3000
+# Every port is bound to 127.0.0.1, so nothing is reachable from the network.
+name: pqs-monitoring
+
+services:
+  pqs:
+    image: python:3.12.16-slim
+    working_dir: /app
+    volumes:
+      - ..:/app:ro                       # the repo, read-only; the code has no dependencies
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    command: ["python", "-m", "pqs", "--host", "0.0.0.0", "--port", "8080"]
+    init: true                           # so `docker compose down` stops it at once
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  prometheus:
+    image: prom/prometheus:v3.5.5
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      - pqs
+
+  grafana:
+    image: grafana/grafana:13.3.2
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"  # open the dashboard without a login, read-only
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/pqs.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus

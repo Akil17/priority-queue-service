@@ -1,0 +1,1073 @@
+{
+  "uid": "pqs-overview",
+  "title": "Priority queue service",
+  "description": "Every queue at a glance: counts, rates, dead letters and wait times, scraped from GET /metrics every 5 s.",
+  "tags": [
+    "pqs"
+  ],
+  "editable": false,
+  "graphTooltip": 1,
+  "refresh": "5s",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "timepicker": {
+    "refresh_intervals": [
+      "5s",
+      "10s",
+      "30s",
+      "1m",
+      "5m"
+    ]
+  },
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "templating": {
+    "list": [
+      {
+        "name": "queue",
+        "label": "Queue",
+        "type": "query",
+        "datasource": {
+          "type": "prometheus",
+          "uid": "pqs-prometheus"
+        },
+        "query": {
+          "query": "label_values(pq_messages_ready, queue)",
+          "refId": "queue"
+        },
+        "definition": "label_values(pq_messages_ready, queue)",
+        "refresh": 2,
+        "multi": true,
+        "includeAll": true,
+        "allValue": ".*",
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
+        "sort": 1
+      }
+    ]
+  },
+  "annotations": {
+    "list": []
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "table",
+      "title": "Queues",
+      "description": "One row per queue, now. Ready counts all three priorities. Dead letters waiting = in the dead-letter store and not held by a worker. Enqueues/s and acks/s are averaged over the last minute.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pqs-prometheus"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "A",
+          "expr": "sum by (queue) (pq_messages_ready{queue=~\"$queue\"})",
+          "legendFormat": "__auto",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "B",
+          "expr": "sum by (queue) (pq_messages_in_flight{queue=~\"$queue\"})",
+          "legendFormat": "__auto",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "C",
+          "expr": "sum by (queue) (pq_dead_letter_messages{queue=~\"$queue\"} - pq_dead_letters_in_flight{queue=~\"$queue\"})",
+          "legendFormat": "__auto",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "D",
+          "expr": "sum by (queue) (pq_dead_letters_in_flight{queue=~\"$queue\"})",
+          "legendFormat": "__auto",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "E",
+          "expr": "sum by (queue) (rate(pq_enqueued_total{queue=~\"$queue\"}[1m]))",
+          "legendFormat": "__auto",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "F",
+          "expr": "sum by (queue) (rate(pq_acked_total{queue=~\"$queue\"}[1m]))",
+          "legendFormat": "__auto",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "G",
+          "expr": "max by (queue) (pq_oldest_message_age_seconds{queue=~\"$queue\"})",
+          "legendFormat": "__auto",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "H",
+          "expr": "sum by (queue) (pq_stored_bytes{queue=~\"$queue\"})",
+          "legendFormat": "__auto",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "merge",
+          "options": {}
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "queue": 0,
+              "Value #A": 1,
+              "Value #B": 2,
+              "Value #C": 3,
+              "Value #D": 4,
+              "Value #E": 5,
+              "Value #F": 6,
+              "Value #G": 7,
+              "Value #H": 8
+            },
+            "renameByName": {
+              "queue": "Queue",
+              "Value #A": "Ready",
+              "Value #B": "In flight",
+              "Value #C": "Dead letters waiting",
+              "Value #D": "Dead letters held",
+              "Value #E": "Enqueues/s",
+              "Value #F": "Acks/s",
+              "Value #G": "Oldest ready age",
+              "Value #H": "Stored bytes"
+            }
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "align": "auto",
+            "cellOptions": {
+              "type": "auto"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Ready"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "In flight"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Dead letters waiting"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Dead letters held"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Enqueues/s"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix: msg/s"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Acks/s"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix: msg/s"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Oldest ready age"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Stored bytes"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "bytes"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "sortBy": [
+          {
+            "displayName": "Queue",
+            "desc": false
+          }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Messages: ready by priority, and in flight",
+      "description": "Stacked, so the top line is every message the selected queues hold (dead letters not included).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pqs-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 30,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "normal",
+              "group": "A"
+            }
+          },
+          "decimals": 0
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "ready HIGH"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "ready MEDIUM"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "ready LOW"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "yellow"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "in flight"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "A",
+          "expr": "sum(pq_messages_ready{queue=~\"$queue\",priority=\"HIGH\"})",
+          "legendFormat": "ready HIGH",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "B",
+          "expr": "sum(pq_messages_ready{queue=~\"$queue\",priority=\"MEDIUM\"})",
+          "legendFormat": "ready MEDIUM",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "C",
+          "expr": "sum(pq_messages_ready{queue=~\"$queue\",priority=\"LOW\"})",
+          "legendFormat": "ready LOW",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "D",
+          "expr": "sum(pq_messages_in_flight{queue=~\"$queue\"})",
+          "legendFormat": "in flight",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Message rates",
+      "description": "Per second, from the counters with rate(). Redeliveries are split by reason (timeout, nack). Refused = enqueues turned away because the queue was full.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pqs-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "suffix: msg/s",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "enqueued"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "acked"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "dead-lettered"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "expired"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "purple"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "refused enqueues"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "dark-red"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "A",
+          "expr": "sum(rate(pq_enqueued_total{queue=~\"$queue\"}[$__rate_interval]))",
+          "legendFormat": "enqueued",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "B",
+          "expr": "sum(rate(pq_acked_total{queue=~\"$queue\"}[$__rate_interval]))",
+          "legendFormat": "acked",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "C",
+          "expr": "sum by (reason) (rate(pq_redelivered_total{queue=~\"$queue\"}[$__rate_interval]))",
+          "legendFormat": "redelivered ({{reason}})",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "D",
+          "expr": "sum(rate(pq_dead_lettered_total{queue=~\"$queue\"}[$__rate_interval]))",
+          "legendFormat": "dead-lettered",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "E",
+          "expr": "sum(rate(pq_expired_total{queue=~\"$queue\"}[$__rate_interval]))",
+          "legendFormat": "expired",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "F",
+          "expr": "sum(rate(pq_enqueue_rejected_total{queue=~\"$queue\"}[$__rate_interval]))",
+          "legendFormat": "refused enqueues",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Dead letters",
+      "description": "Left axis: dead letters waiting in the dead-letter line, and held by a worker. Right axis (dashed): consumed (acked) per second, and dropped per second because the line was full.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pqs-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 15
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "waiting"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "held"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "consumed/s"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "dropped/s"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "dark-red"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*/s$"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "suffix: msg/s"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    10,
+                    10
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "A",
+          "expr": "sum(pq_dead_letter_messages{queue=~\"$queue\"} - pq_dead_letters_in_flight{queue=~\"$queue\"})",
+          "legendFormat": "waiting",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "B",
+          "expr": "sum(pq_dead_letters_in_flight{queue=~\"$queue\"})",
+          "legendFormat": "held",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "C",
+          "expr": "sum(rate(pq_dead_letters_consumed_total{queue=~\"$queue\"}[$__rate_interval]))",
+          "legendFormat": "consumed/s",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "D",
+          "expr": "sum(rate(pq_dead_letters_dropped_total{queue=~\"$queue\"}[$__rate_interval]))",
+          "legendFormat": "dropped/s",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Wait time, enqueue to first delivery",
+      "description": "p50 and p95 by priority, from the pq_wait_seconds histogram over the rate window. Empty while nothing is being delivered.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pqs-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 15
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "A",
+          "expr": "histogram_quantile(0.5, sum by (le, priority) (rate(pq_wait_seconds_bucket{queue=~\"$queue\"}[$__rate_interval])))",
+          "legendFormat": "p50 {{priority}}",
+          "instant": false,
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le, priority) (rate(pq_wait_seconds_bucket{queue=~\"$queue\"}[$__rate_interval])))",
+          "legendFormat": "p95 {{priority}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Oldest ready message age",
+      "description": "Age of the oldest message waiting to be dequeued, per queue, measured from its first enqueue. 0 when nothing is ready.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pqs-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 23
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "A",
+          "expr": "max by (queue) (pq_oldest_message_age_seconds{queue=~\"$queue\"})",
+          "legendFormat": "{{queue}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Stored bytes",
+      "description": "Payload bytes of ready and in-flight messages, per queue (dead letters not counted). Compare with the queue's max_bytes.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pqs-prometheus"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 23
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "mode": "none",
+              "group": "A"
+            }
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ],
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pqs-prometheus"
+          },
+          "refId": "A",
+          "expr": "sum by (queue) (pq_stored_bytes{queue=~\"$queue\"})",
+          "legendFormat": "{{queue}}",
+          "instant": false,
+          "range": true
+        }
+      ]
+    }
+  ]
+}
