@@ -63,6 +63,8 @@ DRAIN_BYTES = 8 * 1024 * 1024  # most of a refused body the server reads and dis
 DRAIN_SECONDS = 2.0  # longest it spends doing that
 POLL_SLICE = 0.25  # seconds; a long poll checks this often whether its client hung up
 
+# ----- routing: which error gives which status, which path goes to which handler -----
+
 _STATUS = [  # checked in order, so subclasses come before their parents
     (PayloadTooLarge, HTTPStatus.REQUEST_ENTITY_TOO_LARGE),
     (InvalidArgument, HTTPStatus.BAD_REQUEST),
@@ -98,11 +100,15 @@ class _HttpError(Exception):
 
 
 class Handler(BaseHTTPRequestHandler):
+    """One HTTP request: find the route, check the input, call QueueService, write the reply."""
+
     protocol_version = "HTTP/1.1"  # keep connections open between requests
     timeout = 60  # seconds a client may stay silent mid-request or between requests; long polls don't read the socket
     service: QueueService  # set by make_server
     quiet = True
     drain_body = False  # set when a request is refused without reading its body
+
+    # ----- setup and entry points (the stdlib server calls these) -----
 
     def setup(self) -> None:
         super().setup()
@@ -147,6 +153,8 @@ class Handler(BaseHTTPRequestHandler):
             self.log_error("unhandled error on %s %s\n%s", method, self.path, traceback.format_exc())
             self.close_connection = True
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "InternalError", "message": "unexpected server error"})
+
+    # ----- input checks: refusing a bad request, reading the body -----
 
     def _refuse_body(self, status: HTTPStatus, message: str) -> NoReturn:
         """Answer without reading the body, then hang up (see finish for why not at once)."""
@@ -257,6 +265,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send_json(HTTPStatus.OK, {"outcome": self.service.nack_dead_letter(queue, message_id, receipt)})
 
+    # ----- long poll -----
+
     def _long_poll(self, dequeue, queue: str, wait: object):
         """Dequeue (main or dead-letter, as passed in), waiting in slices of at most POLL_SLICE seconds and stopping early if the client hung up.
 
@@ -296,6 +306,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    # ----- refused requests: hang up after the reply -----
+
     def finish(self) -> None:
         super().finish()  # sends the reply
         if self.drain_body:
@@ -325,6 +337,8 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:  # the wait ran out, or the client reset the connection
             pass
 
+    # ----- logging -----
+
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002 (stdlib signature)
         if not self.quiet:
             super().log_message(format, *args)
@@ -335,6 +349,8 @@ class Handler(BaseHTTPRequestHandler):
         message = (format % args).translate(_LOG_ESCAPES)
         sys.stderr.write(f"{self.address_string()} - {message}\n")
 
+
+# ----- input checks: the raw request lines -----
 
 class _LineRecorder:
     """Wraps the request stream: every call passes through, and the lines read with readline are kept."""
@@ -352,7 +368,11 @@ class _LineRecorder:
         return getattr(self._stream, name)
 
 
+# ----- server -----
+
 class _Server(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a longer accept backlog."""
+
     request_queue_size = 128  # the default of 5 made busy clients wait for a SYN retransmit (0.6 to 2 s) in connection setup
 
 
@@ -362,6 +382,8 @@ def make_server(service: QueueService, host: str = "127.0.0.1", port: int = 8080
     server.daemon_threads = True
     return server
 
+
+# ----- input checks: the fields of a request body -----
 
 def _only(body: dict, allowed: set[str]) -> None:
     unknown = set(body) - allowed
@@ -382,6 +404,8 @@ def _decode_payload(body: dict) -> object:
     except ValueError:  # bad characters or padding (binascii.Error), or non-ASCII text
         raise InvalidArgument("payload is not valid base64") from None
 
+
+# ----- responses: how data is written as JSON -----
 
 def _payload_json(payload: bytes | str) -> dict:
     if isinstance(payload, bytes):

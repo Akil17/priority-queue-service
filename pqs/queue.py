@@ -67,6 +67,8 @@ _LINES = len(Priority) + 1
 
 @dataclass(slots=True, eq=False)
 class _Message:
+    """One stored message: its payload, its place in line, its times and its current delivery."""
+
     id: str
     payload: bytes | str
     size: int  # payload bytes (UTF-8 for text), counted in Queue._bytes
@@ -85,17 +87,38 @@ class Queue:
     """A priority queue with leases, retries, a dead-letter store, TTL and metrics.
 
     Thread-safe: every public method takes self._lock. Different queues never share a lock.
+
+    Where things are (category: names):
+      locking: _lock, _wakeup (waiting dequeues), _dead_wakeup (waiting dead-letter workers)
+      storing messages: _messages, _seq, _ready, _ready_count, _stale;
+        _remove, _push_ready, _peek_ready, _pop_ready, _find, _is_ready
+      timers: _leases, _expiry; _leased, _next_lease_deadline
+      counts and limits: _in_flight, _bytes, _dead_in_flight, max_messages and max_bytes (checked in enqueue); _takeable
+      metrics counters and rates: the eight _*_total counters, _enqueue_rate, _ack_rate, _wait_time
+      producers: enqueue
+      consumers: dequeue, ack, nack; _lease (dead letters too), _held
+      dead-letter workers: dequeue_dead_letter, ack_dead_letter, nack_dead_letter; _held_letter
+      dead-letter store: _dead (and the dead-letter line in _ready); _trim_dead
+      outcomes of a failed delivery: _fail
+      cleanup: _housekeep, _compact
+      the dequeue loop: _take
+      internals (caller holds self._lock): the underscore methods under that banner
+      checks: check_invariants
+      admin and monitoring: config, configure; dead_letters, metrics
     """
 
     def __init__(self, name: str, config: QueueConfig | None = None, clock: Clock = time.monotonic) -> None:
         self.name = name
         self._config = config or QueueConfig()
         self._clock = clock
+
+        # ----- locking -----
         self._lock = threading.Lock()
         self._wakeup = threading.Condition(self._lock)  # waiting dequeues sleep on this
         # Dead-letter workers wait on their own condition (same lock), so a notify() meant for one kind can't wake the other.
         self._dead_wakeup = threading.Condition(self._lock)
 
+        # ----- storing messages -----
         self._seq = 0
         self._messages: dict[str, _Message] = {}  # every READY and IN_FLIGHT message
         # One heap of (seq, id) per priority, then one for the dead-letter line. A message that expires while
@@ -103,14 +126,23 @@ class Queue:
         self._ready: list[list[tuple[int, str]]] = [[] for _ in range(_LINES)]
         self._ready_count = [0] * _LINES
         self._stale = [0] * _LINES
+
+        # ----- timers -----
         # (deadline, seq, delivery number, id), for main and dead-letter deliveries. Entries for acked or redelivered messages go stale.
         self._leases: list[tuple[float, int, int, str]] = []
         self._expiry: list[tuple[float, int, str]] = []  # (expires_at, seq, id), TTL messages only
+
+        # ----- counts and limits -----
         self._in_flight = 0
         self._bytes = 0  # sum of size over _messages; dead letters are not counted
+
+        # ----- dead-letter store -----
         self._dead: collections.OrderedDict[str, _Message] = collections.OrderedDict()  # dead letters, waiting or held, oldest first
+
+        # ----- counts and limits: dead letters held by workers -----
         self._dead_in_flight = 0  # dead letters held by a worker
 
+        # ----- metrics counters and rates -----
         self._enqueued_total = [0] * len(Priority)
         self._acked_total = [0] * len(Priority)
         self._redelivered_total = {"timeout": 0, "nack": 0}
@@ -304,6 +336,8 @@ class Queue:
                 config=self._config,
             )
 
+    # ----- checks: what the bookkeeping must agree on (used by the tests) -----
+
     def check_invariants(self) -> None:
         """Raise AssertionError if the bookkeeping disagrees with itself. Used by the tests."""
         with self._lock:
@@ -363,6 +397,8 @@ class Queue:
 
     # ----- internals (caller holds self._lock) -----
 
+    # ----- cleanup: applies due timeouts and expiries -----
+
     def _housekeep(self, now: float) -> None:
         """Apply every time-based change that is due."""
         while self._leases and self._leases[0][0] <= now:
@@ -381,6 +417,8 @@ class Queue:
                 self._expired_total += 1
             # An in-flight message past its TTL is handled when its lease ends (see _fail).
         self._compact()
+
+    # ----- outcomes of a failed delivery -----
 
     def _fail(self, msg: _Message, at: float, reason: str) -> str:
         """A delivery failed at time `at`: the lease deadline for a timeout, the call time for a nack."""
@@ -415,6 +453,8 @@ class Queue:
         self._push_ready(msg)  # same seq, so it keeps its original place in line
         self._wakeup.notify()
         return "requeued"
+
+    # ----- consumers: leasing a message, and checking a receipt -----
 
     def _lease(self, msg: _Message, now: float, receipt: str) -> Delivery | DeadLetterDelivery:
         msg.state = State.IN_FLIGHT
@@ -462,6 +502,8 @@ class Queue:
             raise StaleReceipt(f"receipt is not from the current delivery of dead letter {message_id}")
         return msg
 
+    # ----- storing messages: remove, push and peek at ready entries -----
+
     def _remove(self, msg: _Message) -> None:
         """Delete a stored message and give back its bytes. Every removal goes through here, so the count can't drift."""
         del self._messages[msg.id]
@@ -484,11 +526,15 @@ class Queue:
             self._stale[line] -= 1
         return None
 
+    # ----- counts and limits: may a dead-letter worker take one more -----
+
     def _takeable(self, lines) -> bool:
         """False while workers hold max_dead_letters letters and `lines` is the dead-letter line. The main lines are always takeable."""
         if lines != (_DEAD_LINE,):
             return True
         return self._dead_in_flight < self._config.max_dead_letters
+
+    # ----- storing messages: pop a ready entry, find a message -----
 
     def _pop_ready(self, lines) -> _Message | None:
         for line in lines:  # HIGH, MEDIUM, LOW for dequeue; the dead-letter line for dequeue_dead_letter
@@ -504,6 +550,8 @@ class Queue:
         msg = self._messages.get(message_id)
         return msg if msg is not None else self._dead.get(message_id)
 
+    # ----- timers: which lease entry is live, and the next deadline -----
+
     def _leased(self, message_id: str, delivery: int) -> _Message | None:
         """The message a lease entry belongs to, if the entry is its current lease; None for a stale entry."""
         msg = self._find(message_id)
@@ -517,9 +565,13 @@ class Queue:
             heapq.heappop(self._leases)
         return None
 
+    # ----- storing messages: is an entry ready -----
+
     def _is_ready(self, message_id: str) -> bool:
         msg = self._find(message_id)
         return msg is not None and msg.state is State.READY
+
+    # ----- cleanup: rebuilds heaps that hold dead entries -----
 
     def _compact(self) -> None:
         """Rebuild a heap once dead entries outnumber live ones, so memory stays bounded."""
@@ -535,6 +587,8 @@ class Queue:
             self._expiry = [e for e in self._expiry if e[2] in self._messages]
             heapq.heapify(self._expiry)
 
+    # ----- dead-letter store: trimming and drops -----
+
     def _trim_dead(self) -> None:
         """Drop the oldest waiting dead letters past max_dead_letters. Held letters don't count, and are never dropped."""
         while self._ready_count[_DEAD_LINE] > self._config.max_dead_letters:
@@ -542,6 +596,8 @@ class Queue:
             del self._dead[msg.id]
             self._dead_dropped_total += 1
 
+
+# ----- input checks (module-level helpers) -----
 
 def _check_payload(payload: object) -> tuple[bytes | str, int]:
     if isinstance(payload, str):

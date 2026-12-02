@@ -7,10 +7,14 @@ import math
 import re
 from dataclasses import dataclass, field
 
+# ----- limits and name rule -----
+
 QUEUE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
 MAX_WAIT_SECONDS = 20.0  # longest a dequeue may block (long poll), like SQS
 MAX_PAYLOAD_BYTES = 256 * 1024  # highest max_payload_bytes a queue may set; the HTTP request-size cap is sized for it
 
+
+# ----- data shapes: priority and state -----
 
 class Priority(enum.IntEnum):
     """Lower value is served first."""
@@ -38,8 +42,12 @@ class State(enum.Enum):
     IN_FLIGHT = "in_flight"
 
 
+# ----- config and its checks -----
+
 @dataclass(frozen=True)
 class QueueConfig:
+    """The settings of one queue. Frozen: configure() replaces it whole, and __post_init__ checks every value."""
+
     visibility_timeout: float = 30.0  # seconds a dequeued message stays hidden
     max_redeliveries: int = 5  # returns to the line after a failure; one more failure -> dead-letter
     max_payload_bytes: int = MAX_PAYLOAD_BYTES  # at most MAX_PAYLOAD_BYTES
@@ -60,6 +68,8 @@ class QueueConfig:
             raise InvalidArgument(f"max_payload_bytes must be at most {MAX_PAYLOAD_BYTES}")
 
 
+# ----- data shapes: what a consumer receives -----
+
 @dataclass(frozen=True)
 class Delivery:
     """What a consumer gets from dequeue."""
@@ -73,6 +83,8 @@ class Delivery:
 
 @dataclass(frozen=True)
 class DeadLetter:
+    """A message that used up its redeliveries, as dead_letters() shows it."""
+
     message_id: str
     payload: bytes | str
     priority: Priority
@@ -87,6 +99,8 @@ class DeadLetterDelivery(DeadLetter):
     receipt: str
 
 
+# ----- data shapes: the metrics snapshot -----
+
 @dataclass(frozen=True)
 class HistogramSnapshot:
     """Counts as in a Prometheus histogram: cumulative_counts[i] observations were <= bounds[i]."""
@@ -99,6 +113,8 @@ class HistogramSnapshot:
 
 @dataclass(frozen=True)
 class QueueMetrics:
+    """A snapshot of one queue: counts now, totals since it started, rates and wait times."""
+
     queue: str
     ready: dict[str, int]  # by priority name
     in_flight: int
@@ -120,15 +136,21 @@ class QueueMetrics:
     config: QueueConfig = field(repr=False, default_factory=QueueConfig)
 
 
+# ----- errors -----
+
 class QueueError(Exception):
     """Base class for every error this service raises on purpose."""
 
 
 class InvalidArgument(QueueError, ValueError):
+    """A value from the caller is not acceptable: wrong type or range, a bad name, or an unknown setting."""
+
     pass
 
 
 class PayloadTooLarge(InvalidArgument):
+    """The payload is larger than the queue's max_payload_bytes."""
+
     pass
 
 
@@ -141,10 +163,14 @@ class TooManyQueues(QueueError):
 
 
 class QueueNotFound(QueueError, LookupError):
+    """No queue has this name."""
+
     pass
 
 
 class QueueAlreadyExists(QueueError):
+    """A queue with this name already exists."""
+
     pass
 
 
@@ -159,6 +185,8 @@ class LeaseExpired(QueueError):
 class StaleReceipt(LeaseExpired):
     """The receipt belongs to an earlier delivery; the message was redelivered since."""
 
+
+# ----- config checks (helper) -----
 
 def _is_positive_number(value: object) -> bool:
     if not isinstance(value, (int, float)) or isinstance(value, bool):

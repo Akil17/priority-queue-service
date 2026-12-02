@@ -21,6 +21,8 @@ from .models import (
 )
 from .queue import Clock, Queue
 
+# ----- counts and limits -----
+
 MAX_QUEUES = 1000  # each queue costs memory and a set of metric series, and anyone who can reach the API can create them
 
 
@@ -29,7 +31,11 @@ class QueueService:
 
     def __init__(self, clock: Clock = time.monotonic) -> None:
         self._clock = clock
+
+        # ----- locking -----
         self._lock = threading.Lock()
+
+        # ----- registry -----
         self._queues: dict[str, Queue] = {}
 
     # ----- admin -----
