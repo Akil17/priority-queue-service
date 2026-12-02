@@ -8,6 +8,8 @@ from collections.abc import Iterable
 
 from .models import HistogramSnapshot, QueueMetrics
 
+# ----- metrics counters and rates (a queue updates these under its lock) -----
+
 WAIT_BUCKETS = (0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 60, 300)  # seconds; upper bounds for pq_wait_seconds
 
 
@@ -59,6 +61,8 @@ class Histogram:
     def snapshot(self) -> HistogramSnapshot:
         return HistogramSnapshot(WAIT_BUCKETS, tuple(itertools.accumulate(self._counts)), self._sum, self._count)
 
+
+# ----- Prometheus text output -----
 
 _METRICS = [
     # name, type, help
