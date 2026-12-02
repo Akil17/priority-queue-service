@@ -50,6 +50,75 @@ python3 -m stubs.consumer --dead-letters                         # takes and ack
 curl -s localhost:8080/metrics
 ```
 
+### Live dashboard (Grafana)
+
+`monitoring/` runs the service, Prometheus and Grafana together, and `monitoring/traffic.sh` sends live traffic, so you can watch the queues much as the RabbitMQ management page shows them. The dashboard has a table with one row per queue (ready, in flight, dead letters waiting and held, enqueues and acks per second, oldest ready age, stored bytes), and charts of messages by priority, message rates, dead letters, wait time (p50 and p95) and stored bytes. The Queue menu at the top picks which queues it shows.
+
+I run the service in a container too, so Prometheus reaches it by name in the same way under Docker Desktop and Colima. The container uses the repo read-only and needs no build step.
+
+**What you need:** a Mac with [Homebrew](https://brew.sh) and git, Python 3.11 or later for the traffic script (check with `python3 --version`; if it is older, run `brew install python` and open a new terminal), and about 3 GB of free disk for the images.
+
+1. **Get the code.** Every command below runs from this folder. Keep it inside your home folder, which is what Docker Desktop and Colima share with containers by default.
+
+   ```bash
+   git clone https://github.com/ShivamGupta42/priority-queue-service.git
+   cd priority-queue-service
+   ```
+
+2. **Install Docker and start it.** Either install Docker Desktop and open it once, or use Colima, a small Docker runtime for the Mac:
+
+   ```bash
+   brew install colima docker docker-compose
+   mkdir -p ~/.docker/cli-plugins
+   ln -sfn "$(brew --prefix)/opt/docker-compose/bin/docker-compose" ~/.docker/cli-plugins/docker-compose   # makes `docker compose` work
+   colima start
+   ```
+
+   Check: `docker info` prints details about the server, with no error.
+
+3. **Start the service, Prometheus and Grafana.** The first run downloads about 2.6 GB of images, which takes a few minutes.
+
+   ```bash
+   docker compose -f monitoring/docker-compose.yml up -d
+   ```
+
+   Check: `docker compose -f monitoring/docker-compose.yml ps` lists `grafana`, `pqs` and `prometheus` with a status starting with `Up`, and `curl localhost:8080/healthz` prints `{"status": "ok"}`.
+
+4. **Send live traffic.** In a terminal:
+
+   ```bash
+   ./monitoring/traffic.sh
+   ```
+
+   It creates two queues and keeps sending until you press Ctrl-C, which stops everything it started.
+   - `emails`, with the default settings: a producer sends about 45 messages a second, and a consumer acks all of them.
+   - `orders`, set to fail fast (a 1 s visibility timeout and one redelivery): a producer sends 15 to 20 messages a second. Its consumer drops half of what it takes, so messages come back and about a quarter end up dead-lettered. A dead-letter worker takes and acks those.
+
+5. **Open http://localhost:3000.** The "Priority queue service" dashboard opens without a login. Within about 30 seconds the table shows a row for `emails` and one for `orders`, and after a minute the rates settle near the numbers above. The page refreshes every 5 s, which is also how often Prometheus reads `/metrics`.
+
+6. **Stop everything.** Press Ctrl-C in the traffic terminal, then:
+
+   ```bash
+   docker compose -f monitoring/docker-compose.yml down
+   colima stop        # only if you use Colima
+   ```
+
+Good to know:
+- The service runs in the container on port 8080, so don't also run `python3 -m pqs` on the host; the two would need the same port.
+- Queues live in memory, so they are empty again whenever the container restarts, and Prometheus keeps no history after `down`.
+- Every port (8080 for the service, 9090 for Prometheus, 3000 for Grafana) is bound to 127.0.0.1, so nothing is reachable from the network.
+- The stubs open a new connection for every request, so the traffic script sends small batches with a pause. A producer run flat out can use up the Mac's local ports within a minute, and then every call fails with `Can't assign requested address`.
+
+If something goes wrong:
+
+| What you see | What to do |
+|---|---|
+| `docker compose` is reported as an unknown command | The plugin link from step 2 is missing: run its `mkdir` and `ln` lines again. |
+| `colima start` never finishes | Run `colima stop --force`, then `colima start`. If it still hangs, `colima delete` followed by `colima start` makes a fresh one; that deletes Colima's containers and images, not your files. |
+| `traffic.sh` says the service is not answering | Step 3 is not done, or the containers stopped: run the `up -d` command again. |
+| `port is already allocated` on `up -d` | Something else is using 8080, 9090 or 3000, often a `python3 -m pqs` left running. Stop it and run `up -d` again. |
+| The dashboard is empty | Wait 10 s, check that the Queue menu says All, and check that `curl localhost:8080/metrics` prints lines starting with `pq_`. |
+
 ## API
 
 | Operation | Library (`QueueService`) | HTTP |
