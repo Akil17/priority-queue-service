@@ -71,7 +71,7 @@ curl -s localhost:8080/metrics
 
 3. Open http://localhost:3000. The "Priority queue service" dashboard opens without a login (its own address is http://localhost:3000/d/pqs-overview). It refreshes every 5 s, which is also how often Prometheus reads `/metrics`.
 
-4. Send traffic with the stubs, each command in its own terminal from the repo folder, and stop each with Ctrl-C. The stubs open a new connection for every request, so I keep the producers to small batches with a pause. A producer running flat out can use up the Mac's local ports within a minute, and then every call fails with `Can't assign requested address`.
+4. Send traffic with the stubs, each command in its own terminal from the repo folder. Stop each with Ctrl-C; a consumer needs it pressed twice, because its worker threads finish their current wait first. The stubs open a new connection for every request, so I keep the producers to small batches with a pause. A producer running flat out can use up the Mac's local ports within a minute, and then every call fails with `Can't assign requested address`.
 
    ```bash
    # first the two queues: emails with the defaults, and orders, which fails fast (a 1 s visibility timeout, dead-lettered after one redelivery)
